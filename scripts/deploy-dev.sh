@@ -20,10 +20,16 @@
 #   * SSH access to the HA OS host (default homeassistant.local, override with
 #     HA_HOST) with a user that can write /addons and /config and run the `ha`
 #     CLI — confirmed as root over the built-in SSH add-on/HAOS SSH.
-#   * `addon` target only: docker with the buildx plugin on this host, and a
-#     GHCR login that can push (docker login ghcr.io -u <user>, PAT with
-#     write:packages — or set GHCR_TOKEN). Pruning old dev tags additionally
-#     needs delete:packages (same token, or a working `gh auth`).
+#   * `addon` target only, one of two image builders (picked automatically, or set
+#     DEPLOY_ENGINE=buildx|podman):
+#       - buildx: a real docker with the buildx plugin (the Fedora workstation);
+#       - podman: rootless podman, also when `docker` is only podman's emulation
+#         (the Ubuntu workstation) — that emulation answers `docker buildx version`
+#         but has no `--builder`, so it cannot run the buildx path.
+#     Plus a GHCR login that can push: an existing `docker login`/`podman login
+#     ghcr.io`, or GHCR_TOKEN (PAT with write:packages), or else the `gh auth`
+#     token, which works when it carries write:packages. Pruning old dev tags
+#     additionally needs delete:packages (same token, or a working `gh auth`).
 set -euo pipefail
 
 HA_HOST="${HA_HOST:-homeassistant.local}"
@@ -77,23 +83,81 @@ platform_for() {
   esac
 }
 
+# Which image builder this host has: "buildx" (docker + the buildx plugin) or
+# "podman". `docker --version` is checked for podman's emulation first, because
+# that emulation also answers `docker buildx version` (with buildah's version) and
+# then fails at `docker buildx build --builder`. DEPLOY_ENGINE overrides.
+detect_engine() {
+  case "${DEPLOY_ENGINE:-}" in
+    buildx | podman) echo "$DEPLOY_ENGINE"; return ;;
+    "") ;;
+    *) echo "ERROR: DEPLOY_ENGINE must be buildx or podman, not '$DEPLOY_ENGINE'" >&2; exit 1 ;;
+  esac
+  if command -v docker >/dev/null && ! docker --version 2>/dev/null | grep -qi podman \
+      && docker buildx version >/dev/null 2>&1; then
+    echo buildx
+  elif command -v podman >/dev/null; then
+    echo podman
+  else
+    echo "ERROR: need docker with the buildx plugin, or podman" >&2
+    exit 1
+  fi
+}
+
+# The CLI that logs in and pushes for $ENGINE.
+engine_cli() {
+  if [ "$ENGINE" = podman ]; then echo podman; else echo docker; fi
+}
+
+# Whether the engine already holds a ghcr.io credential. podman keeps its logins in
+# $XDG_RUNTIME_DIR, so they are gone after a reboot; docker's live in ~/.docker.
+ghcr_logged_in() {
+  if [ "$ENGINE" = podman ]; then
+    podman login --get-login ghcr.io >/dev/null 2>&1
+  else
+    [ -f "$HOME/.docker/config.json" ] && grep -q 'ghcr.io' "$HOME/.docker/config.json"
+  fi
+}
+
 # Fail early with an actionable message if this host can't push to GHCR,
-# rather than deep inside a multi-minute buildx run. GHCR_TOKEN (a PAT with
-# write:packages) auto-logs-in; otherwise we require an existing docker login.
+# rather than deep inside a multi-minute build. GHCR_TOKEN (a PAT with
+# write:packages) auto-logs-in; then an existing login is used; then the
+# `gh auth` token, which can push when it was granted write:packages.
 preflight_ghcr() {
-  command -v docker >/dev/null || { echo "ERROR: docker not found on this host" >&2; exit 1; }
-  docker buildx version >/dev/null 2>&1 || { echo "ERROR: docker buildx plugin not available" >&2; exit 1; }
+  local cli token
+  cli="$(engine_cli)"
   if [ -n "${GHCR_TOKEN:-}" ]; then
-    echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_OWNER" --password-stdin >/dev/null
+    echo "$GHCR_TOKEN" | "$cli" login ghcr.io -u "$GHCR_OWNER" --password-stdin >/dev/null
     return
   fi
-  if [ -f "$HOME/.docker/config.json" ] && grep -q 'ghcr.io' "$HOME/.docker/config.json"; then
+  if ghcr_logged_in; then
     return
+  fi
+  if token="$(gh auth token -h github.com 2>/dev/null)" && [ -n "$token" ]; then
+    echo "--- logging $cli in to ghcr.io with the gh CLI's token ---"
+    if echo "$token" | "$cli" login ghcr.io -u "$GHCR_OWNER" --password-stdin >/dev/null; then
+      return
+    fi
   fi
   echo "ERROR: not logged in to ghcr.io. Either:" >&2
-  echo "  docker login ghcr.io -u <github-user>   # paste a PAT with write:packages" >&2
+  echo "  $cli login ghcr.io -u <github-user>   # paste a PAT with write:packages" >&2
   echo "  # or: export GHCR_TOKEN=<that PAT> and re-run" >&2
   exit 1
+}
+
+# podman builds a foreign arch by running the target's binaries under QEMU, and
+# unlike the buildx path below nothing here installs that. Say so before the
+# build fails half-way with "exec format error".
+check_podman_cross() {
+  local platform="$1" target host
+  target="${platform#linux/}"; target="${target%%/*}"
+  host="$(uname -m)"
+  case "$target" in amd64) target=x86_64 ;; arm64) target=aarch64 ;; arm) target=arm ;; esac
+  if [ "$target" != "$host" ] && [ ! -e "/proc/sys/fs/binfmt_misc/qemu-$target" ]; then
+    echo "ERROR: building $platform on $host needs QEMU binfmt for $target, which is not registered." >&2
+    echo "  Ubuntu: sudo apt install qemu-user-static    Fedora: sudo dnf install qemu-user-static" >&2
+    exit 1
+  fi
 }
 
 # A docker-container buildx builder (the default 'docker' driver can't export
@@ -139,16 +203,23 @@ ghcr_token() {
   # working credential sat unused. What `docker login ghcr.io` stored is the PAT that
   # can push here, so it can also list and delete. Same order as
   # scripts/prune-ghcr-tags.sh.
+  # podman's auth.json has the same shape as docker's config.json, so both are read.
   local t
   t="$(python3 - <<'PY' 2>/dev/null || true
 import json, base64, os
-try:
-    d = json.load(open(os.path.expanduser("~/.docker/config.json")))
+paths = [os.environ.get("REGISTRY_AUTH_FILE", ""),
+         os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "containers/auth.json"),
+         os.path.expanduser("~/.config/containers/auth.json"),
+         os.path.expanduser("~/.docker/config.json")]
+for p in paths:
+    try:
+        d = json.load(open(p))
+    except Exception:
+        continue
     a = d.get("auths", {}).get("ghcr.io", {}).get("auth")
     if a:
         print(base64.b64decode(a).decode().split(":", 1)[1])
-except Exception:
-    pass
+        break
 PY
 )"
   if [ -n "$t" ]; then echo "$t"; return; fi
@@ -245,21 +316,36 @@ deploy_addon() {
   dev_version="${base_version%.*}.$(date -u +%Y%m%d%H%M%S)"
   echo "=== deploying dev version $dev_version (from committed $base_version) ==="
 
+  ENGINE="$(detect_engine)"
+  echo "--- image builder: $ENGINE ---"
   preflight_ghcr
-  ensure_builder "$platform"
 
   echo "--- building & pushing $image:$dev_version ($platform) ---"
-  # --cache-{from,to} keep unchanged layers (apt, cargo deps) warm across
-  # deploys, so only what actually changed rebuilds under emulation.
-  docker buildx build \
-    --builder "$BUILDER" \
-    --platform "$platform" \
-    --tag "$image:$dev_version" \
-    --build-arg "ADDON_VERSION=$dev_version" \
-    --cache-from "type=registry,ref=$image:buildcache" \
-    --cache-to "type=registry,ref=$image:buildcache,mode=max" \
-    --push \
-    "$REPO_ROOT/$ADDON_NAME"
+  if [ "$ENGINE" = buildx ]; then
+    ensure_builder "$platform"
+    # --cache-{from,to} keep unchanged layers (apt, cargo deps) warm across
+    # deploys, so only what actually changed rebuilds under emulation.
+    docker buildx build \
+      --builder "$BUILDER" \
+      --platform "$platform" \
+      --tag "$image:$dev_version" \
+      --build-arg "ADDON_VERSION=$dev_version" \
+      --cache-from "type=registry,ref=$image:buildcache" \
+      --cache-to "type=registry,ref=$image:buildcache,mode=max" \
+      --push \
+      "$REPO_ROOT/$ADDON_NAME"
+  else
+    check_podman_cross "$platform"
+    # No registry cache here: podman keeps layers and the Dockerfile's
+    # `RUN --mount=type=cache` dirs in its own local storage, which is warm across
+    # deploys on the same host. Rootless, so nothing it writes is root-owned.
+    podman build \
+      --platform "$platform" \
+      --tag "$image:$dev_version" \
+      --build-arg "ADDON_VERSION=$dev_version" \
+      "$REPO_ROOT/$ADDON_NAME"
+    podman push "$image:$dev_version"
+  fi
 
   echo "--- rsyncing add-on metadata to $HA_HOST:/addons/$ADDON_NAME/ ---"
   # Supervisor needs config.yaml (and the other add-on metadata) present to
