@@ -14,17 +14,20 @@
 //! (48 kHz / S16 / stereo); `LiveAudioDecoder` resamples 48k→44.1k internally.
 #![allow(dead_code)] // wired into routing/sync_group/mod.rs in the same phase
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use airplay_client::{Connection, LiveAudioDecoder, LiveFrameSender, LivePcmFrame};
 use airplay_core::codec::{AudioFormat, SampleRate};
 use airplay_core::device::{Device, DeviceId};
 use airplay_core::features::Features;
 use airplay_core::stream::{PtpMode, StreamConfig, TimingProtocol};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
+use crate::outputs::ap2::probe::{probe, Ap2Reach};
 use crate::outputs::ap2::ptp::SharedAp2Ptp;
 use crate::outputs::ap2::volume::{Ap2Command, SharedAp2Control, AP2_CMD_DEPTH};
 use crate::routing::sync_settings::SharedSyncSettings;
@@ -156,6 +159,148 @@ const AP2_FEEDBACK_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 /// being wrong is an audible reconnect.
 const AP2_FEEDBACK_FAILS: u32 = 2;
 
+/// A chunk whose largest absolute sample exceeds this counts as audible (≈ −66 dBFS).
+/// Above dither, below anything a person would call sound; an idle anchor captures
+/// exact zeros.
+const AUDIBLE_PEAK: u16 = 16;
+
+/// How long a feed has to have been silent for audio on it to count as *resuming* —
+/// the moment the resume refresh looks at a session's age. Long enough that the gap
+/// between two tracks never qualifies, so a playlist is not interrupted mid-way.
+const RESUME_AFTER_SILENCE: Duration = Duration::from_secs(15);
+
+/// How often a group checks its sessions against the refresh rules. The idle rule is
+/// measured in minutes, so this only bounds how late it fires; the resume rule does
+/// not wait for it (the relay wakes the task directly).
+const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+
+/// After a refresh failed to bring a receiver back, how long until the next try.
+/// Needed because nothing else would: a member the refresh detached is no longer
+/// streamed to, so neither the keepalive nor the PTP watchdog looks at it.
+const REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Bounds for the `GET /info` round-trip a refresh does first.
+const REFRESH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What the relay has seen on one receiver's feed since its session started, for the
+/// refresh rules. Written on the RT relay thread, read by the group task, so atomics
+/// only — no lock, no allocation.
+///
+/// Times are milliseconds on the group's own clock ([`Feeds::now_ms`]).
+struct FeedActivity {
+    /// When this session's feed was registered, i.e. when the session started.
+    started_ms: u64,
+    /// The last audible chunk; `started_ms` until there has been one, so silence is
+    /// counted from the start of the session.
+    audible_ms: AtomicU64,
+    /// Audio came back after at least [`RESUME_AFTER_SILENCE`]; cleared when the task
+    /// has looked at it.
+    resumed: AtomicBool,
+}
+
+impl FeedActivity {
+    fn new(now_ms: u64) -> Self {
+        Self { started_ms: now_ms, audible_ms: AtomicU64::new(now_ms), resumed: AtomicBool::new(false) }
+    }
+
+    /// Record an audible chunk at `now_ms`. Returns true when it ends a silence of at
+    /// least [`RESUME_AFTER_SILENCE`] — the caller then wakes the group task.
+    fn note_audible(&self, now_ms: u64) -> bool {
+        let prev = self.audible_ms.swap(now_ms, Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= RESUME_AFTER_SILENCE.as_millis() as u64 {
+            self.resumed.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+}
+
+/// One receiver's live PCM feed as the relay fans to it.
+struct Feed {
+    name: String,
+    sender: LiveFrameSender,
+    activity: Arc<FeedActivity>,
+}
+
+/// A group's receiver feeds, shared by the relay thread (which writes PCM into them and
+/// notes what it saw) and the group task (which registers them and reads the notes).
+#[derive(Clone)]
+struct Feeds {
+    list: Arc<Mutex<Vec<Feed>>>,
+    /// Zero of the group's clock for [`FeedActivity`] times.
+    epoch: Instant,
+    /// Woken by the relay when audio resumes on any feed.
+    resumed: Arc<Notify>,
+}
+
+impl Feeds {
+    fn new() -> Self {
+        Self { list: Arc::new(Mutex::new(Vec::new())), epoch: Instant::now(), resumed: Arc::new(Notify::new()) }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn register(&self, name: &str, sender: LiveFrameSender) {
+        let activity = Arc::new(FeedActivity::new(self.now_ms()));
+        self.list.lock().unwrap().push(Feed { name: name.to_string(), sender, activity });
+    }
+
+    fn remove(&self, name: &str) {
+        self.list.lock().unwrap().retain(|f| f.name != name);
+    }
+
+    /// The refresh each feed is due for under these settings (in ms; 0 = rule off),
+    /// clearing the resume notes it has now consumed. Returns only the feeds due one.
+    ///
+    /// `watched` names the receivers a refresh is never applied to: those whose broken
+    /// session another signal already detects (see [`refresh_sessions`]). Their resume
+    /// notes are consumed all the same, so one cannot fire later on a stale note.
+    fn due_refreshes(&self, now_ms: u64, idle_ms: u64, max_age_ms: u64, watched: impl Fn(&str) -> bool) -> Vec<(String, Refresh)> {
+        let list = self.list.lock().unwrap();
+        list.iter()
+            .filter_map(|f| {
+                let resumed = f.activity.resumed.swap(false, Ordering::Relaxed);
+                if watched(&f.name) {
+                    return None;
+                }
+                let audible_ms = f.activity.audible_ms.load(Ordering::Relaxed);
+                refresh_due(now_ms, f.activity.started_ms, audible_ms, resumed, idle_ms, max_age_ms).map(|r| (f.name.clone(), r))
+            })
+            .collect()
+    }
+}
+
+/// Why a session is rebuilt although nothing reported it broken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    /// It has carried only silence for the idle limit: rebuild it while nobody can hear.
+    Idle,
+    /// Audio just resumed on a session older than the age limit: rebuild it before the
+    /// music depends on it.
+    Resume,
+}
+
+/// The refresh rules, given one feed's activity (ms on the group clock) and the limits
+/// in ms (0 = that rule is off).
+///
+/// Both exist because a receiver can hold a long-lived session that every health signal
+/// calls fine and still render nothing when real audio finally arrives (a Yamaha WX-021,
+/// 2026-11-28: a session days old and silent until then; a fresh session played at
+/// once). The idle rule keeps a silent session young, so music after a long pause starts
+/// with no rebuild in its way. The resume rule covers a pause too short for that to have
+/// happened, at the cost of one rebuild at the start of the music.
+fn refresh_due(now_ms: u64, started_ms: u64, audible_ms: u64, resumed: bool, idle_ms: u64, max_age_ms: u64) -> Option<Refresh> {
+    if resumed && max_age_ms > 0 && now_ms.saturating_sub(started_ms) >= max_age_ms {
+        return Some(Refresh::Resume);
+    }
+    if idle_ms > 0 && now_ms.saturating_sub(audible_ms) >= idle_ms {
+        return Some(Refresh::Idle);
+    }
+    None
+}
+
 /// A running group's AP2 senders. Dropping it signals the task to stop + TEARDOWN
 /// every receiver session (mirrors `SendspinServerHandle`: drop = tear down), and
 /// drops the capture handle — which closes the capture channel so the RT relay
@@ -270,7 +415,7 @@ async fn connect_one(
     clock_id: u64,
     render_delay_ms: u32,
     rate: u32,
-    senders: &Arc<Mutex<Vec<(String, LiveFrameSender)>>>,
+    feeds: &Feeds,
 ) -> Result<(Connection, mpsc::Receiver<f32>), ConnectFail> {
     let mut last: Option<ConnectFail> = None;
     for attempt in 0..AP2_CONNECT_ATTEMPTS {
@@ -281,7 +426,7 @@ async fn connect_one(
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             tracing::info!("AP2: retrying connect to '{node_name}' ({ip}) — attempt {}/{}", attempt + 1, AP2_CONNECT_ATTEMPTS);
         }
-        match try_connect_once(node_name, ip, clock_id, render_delay_ms, rate, senders).await {
+        match try_connect_once(node_name, ip, clock_id, render_delay_ms, rate, feeds).await {
             Ok(ok) => return Ok(ok),
             Err(fail) => {
                 tracing::warn!(
@@ -307,7 +452,7 @@ async fn try_connect_once(
     clock_id: u64,
     render_delay_ms: u32,
     rate: u32,
-    senders: &Arc<Mutex<Vec<(String, LiveFrameSender)>>>,
+    feeds: &Feeds,
 ) -> Result<(Connection, mpsc::Receiver<f32>), ConnectFail> {
     let device = build_device(ip);
     let config = ap2_stream_config(rate);
@@ -345,13 +490,13 @@ async fn try_connect_once(
     // `rate` in-graph). Register it BEFORE starting so the capture-forward loop fills
     // the decoder during start_live's prefill (else it starts starved).
     let (sender, decoder) = LiveAudioDecoder::create_pair(rate, crate::pw::capture::CHANNELS as u8, AP2_FEED_FRAMES);
-    senders.lock().unwrap().push((node_name.to_string(), sender));
+    feeds.register(node_name, sender);
     // start_streaming_live spawns the RT sender + producer threads. On failure: stop
     // the connection (join those threads, bounded) AND drop the feed we just
     // registered, so a retry starts clean (no orphaned/duplicate sender).
     let start = tokio::time::timeout(AP2_SETUP_TIMEOUT, conn.start_streaming_live(decoder)).await;
     if !matches!(start, Ok(Ok(()))) {
-        senders.lock().unwrap().retain(|(n, _)| n != node_name);
+        feeds.remove(node_name);
         // `stop()` is a FLUSH — it stops the audio but leaves the RTSP session open, so
         // the full release below is what lets the next attempt start clean.
         let _ = tokio::time::timeout(AP2_SETUP_TIMEOUT, conn.stop()).await;
@@ -478,7 +623,7 @@ struct MemberCtx {
     members: Vec<(String, IpAddr, Option<u16>)>,
     rate: u32,
     clock_id: u64,
-    senders: Arc<Mutex<Vec<(String, LiveFrameSender)>>>,
+    feeds: Feeds,
     control: SharedAp2Control,
     /// The host-global grandmaster, so a reconnect can re-arm the receiver's PTP peer
     /// (see [`reconnect_member`]).
@@ -573,7 +718,7 @@ async fn detach_member(
     conns: &mut Vec<(String, Connection)>,
     fwd_tasks: &mut Vec<(String, tokio::task::JoinHandle<()>)>,
 ) {
-    ctx.senders.lock().unwrap().retain(|(n, _)| n != name);
+    ctx.feeds.remove(name);
     for (_, t) in fwd_tasks.iter().filter(|(n, _)| n == name) {
         t.abort();
     }
@@ -633,7 +778,7 @@ async fn reconnect_member(
         // re-added means the recovery is only half done.
         tracing::warn!("AP2: could not re-arm the PTP peer for '{name}' ({addr}): {e}");
     }
-    match connect_one(name, ip, ctx.clock_id, render_delay_ms, ctx.rate, &ctx.senders).await {
+    match connect_one(name, ip, ctx.clock_id, render_delay_ms, ctx.rate, &ctx.feeds).await {
         Ok((conn, volume_rx)) => {
             attach_member(ctx, name, conn, volume_rx, conns, fwd_tasks).await;
             true
@@ -642,6 +787,80 @@ async fn reconnect_member(
             tracing::warn!("AP2: could not rebuild '{name}' ({ip}) @ {}Hz: {}", ctx.rate, fail.msg);
             crate::outputs::ap2::health::Ap2Health::global().set(name, format!("Reconnect failed ({reason}): {}", fail.msg));
             false
+        }
+    }
+}
+
+/// Whether a member's receiver answers `GET /info` right now (see `outputs/ap2/probe.rs`).
+async fn answers(ctx: &MemberCtx, name: &str) -> bool {
+    let Some((ip, _)) = ctx.member(name) else { return false };
+    probe(SocketAddr::new(ip, AP2_PORT), REFRESH_PROBE_TIMEOUT, REFRESH_PROBE_TIMEOUT).await == Ap2Reach::Alive
+}
+
+/// Apply the refresh rules ([`refresh_due`]) to every member, and retry any member a
+/// previous refresh left without a session.
+///
+/// A refresh only goes ahead when the receiver answers `GET /info` first: it trades a
+/// session that *might* have gone deaf for a fresh one, which is only a good trade if
+/// the fresh one can actually be built. Tearing down the session of a receiver that is
+/// switched off would turn "maybe deaf" into "certainly gone".
+///
+/// **Receivers that answer our PTP are left alone.** A two-way receiver (Pioneer
+/// VSX-934: ~7 `Delay_Req`/s, also while it carries only silence) shows a broken session
+/// as a lost clock lock, which the PTP watchdog in `outputs/ap2/liveness.rs` detects and
+/// rebuilds within about 30 s, so a refresh would only cost it a rebuild (3.3 s on the
+/// Pioneer) without covering anything that watchdog does not. The rules are for the
+/// one-way receivers (Yamaha WX-021) that no signal can watch. A receiver counts as
+/// two-way once it has answered in this daemon's lifetime, so until then it is refreshed.
+///
+/// `stranded` holds the members whose rebuild failed and when that was last tried.
+async fn refresh_sessions(
+    ctx: &MemberCtx,
+    sync_settings: &SharedSyncSettings,
+    conns: &mut Vec<(String, Connection)>,
+    fwd_tasks: &mut Vec<(String, tokio::task::JoinHandle<()>)>,
+    stranded: &mut HashMap<String, Instant>,
+) {
+    let (idle_min, max_age_min) = {
+        let s = sync_settings.lock_recover();
+        (s.ap2_idle_refresh_min(), s.ap2_max_session_age_min())
+    };
+
+    let retry: Vec<String> = stranded.iter().filter(|(_, at)| at.elapsed() >= REFRESH_RETRY_INTERVAL).map(|(n, _)| n.clone()).collect();
+    for name in retry {
+        if conns.iter().any(|(n, _)| *n == name) {
+            stranded.remove(&name); // something else brought it back meanwhile
+            continue;
+        }
+        stranded.insert(name.clone(), Instant::now());
+        // Probed first for the same reason as below, and for one more: a connect to a
+        // receiver that is switched off takes two full connect timeouts, during which
+        // this task serves neither commands nor its groupmates' keepalives.
+        if answers(ctx, &name).await && reconnect_member(ctx, &name, "retrying a session refresh that failed", conns, fwd_tasks).await {
+            stranded.remove(&name);
+        }
+    }
+
+    // Collected first, so the PTP service's lock is never taken under the feed list's.
+    let watched: HashSet<&str> =
+        ctx.members.iter().filter(|(_, ip, _)| ctx.ptp.peer_ptp(&ip.to_string()).two_way).map(|(n, _, _)| n.as_str()).collect();
+    let due =
+        ctx.feeds.due_refreshes(ctx.feeds.now_ms(), u64::from(idle_min) * 60_000, u64::from(max_age_min) * 60_000, |n| watched.contains(n));
+    for (name, refresh) in due {
+        if !answers(ctx, &name).await {
+            // Keep the session. The idle rule asks again on the next check; a missed
+            // resume refresh is not retried, since the music already plays on the
+            // session it has. Debug, because an idle receiver that is switched off
+            // would otherwise log this on every check until liveness demotes it.
+            tracing::debug!("AP2: not refreshing '{name}''s session — the receiver does not answer GET /info");
+            continue;
+        }
+        let reason = match refresh {
+            Refresh::Idle => format!("it has carried only silence for {idle_min} min, so it is refreshed while nobody can hear it"),
+            Refresh::Resume => format!("audio resumed on a session older than {max_age_min} min, so it starts on a fresh one"),
+        };
+        if !reconnect_member(ctx, &name, &reason, conns, fwd_tasks).await {
+            stranded.insert(name, Instant::now());
         }
     }
 }
@@ -740,7 +959,7 @@ pub fn start(
     let (capture, mut pcm_rx) = crate::pw::capture::spawn_with_rate("ap2", sink_node_id, rate)
         .map_err(|e| anyhow::anyhow!("failed to start capture for AP2 group: {e}"))?;
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-    let senders: Arc<Mutex<Vec<(String, LiveFrameSender)>>> = Arc::new(Mutex::new(Vec::new()));
+    let feeds = Feeds::new();
 
     // Capture→feed relay on a dedicated SCHED_FIFO OS thread (NOT a tokio task) — so
     // the daemon's general-purpose async work can never preempt the hop from capture
@@ -751,7 +970,7 @@ pub fn start(
     // grandmaster clock. `blocking_recv` drains the capture channel; the thread exits
     // when the channel closes — i.e. when the `Ap2ServerHandle`'s `_capture` is
     // dropped on shutdown (do NOT move the capture handle into this thread).
-    let senders_relay = Arc::clone(&senders);
+    let feeds_relay = feeds.clone();
     let relay = std::thread::Builder::new()
         .name("ap2-relay".into())
         .spawn(move || {
@@ -774,19 +993,29 @@ pub fn start(
             let mut mix_buf: Vec<u8> = Vec::new();
             let mut delay_buf: Vec<u8> = Vec::new();
             while let Some(pcm) = pcm_rx.blocking_recv() {
-                let list = senders_relay.lock().unwrap();
+                let now_ms = feeds_relay.now_ms();
+                let list = feeds_relay.list.lock().unwrap();
                 // Fan out with ZERO steady-state allocation on this RT relay thread:
                 // each sender hands back a recycled buffer via `take_buffer()`, and we
                 // convert the S16LE bytes → i16 straight into it (reusing its
                 // capacity). The decoder returns the buffer to the free-list once it's
                 // drained the samples. (`pcm` is a pooled `PooledBuf` on the capture
                 // side, so the whole capture→feed path is allocation-free once warm.)
-                for (name, s) in list.iter() {
-                    let mut buf = s.take_buffer();
-                    let mixed: &[u8] = if mixer.mix_into(name, &pcm, &mut mix_buf) { &mix_buf } else { &pcm };
-                    let src: &[u8] = if delayer.delay_into(name, delay_fmt, mixed, &mut delay_buf) { &delay_buf } else { mixed };
+                for feed in list.iter() {
+                    let mut buf = feed.sender.take_buffer();
+                    let mixed: &[u8] = if mixer.mix_into(&feed.name, &pcm, &mut mix_buf) { &mix_buf } else { &pcm };
+                    let src: &[u8] = if delayer.delay_into(&feed.name, delay_fmt, mixed, &mut delay_buf) { &delay_buf } else { mixed };
                     buf.extend(src.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
-                    let _ = s.try_send(LivePcmFrame { samples: buf, channels: crate::pw::capture::CHANNELS as u8, sample_rate: rate });
+                    // Judged on what this receiver is actually sent (announcement mixed
+                    // in), since that is what its session has to render.
+                    if buf.iter().any(|s| s.unsigned_abs() > AUDIBLE_PEAK) && feed.activity.note_audible(now_ms) {
+                        feeds_relay.resumed.notify_one();
+                    }
+                    let _ = feed.sender.try_send(LivePcmFrame {
+                        samples: buf,
+                        channels: crate::pw::capture::CHANNELS as u8,
+                        sample_rate: rate,
+                    });
                 }
             }
             tracing::debug!("ap2 relay thread exiting");
@@ -802,15 +1031,8 @@ pub fn start(
     // task can rebuild one receiver's session without the reconciler restarting the
     // group. Owns its own clone of `members` — the connect loop below iterates the
     // original.
-    let ctx = MemberCtx {
-        members: members.clone(),
-        rate,
-        clock_id,
-        senders: Arc::clone(&senders),
-        control: control.clone(),
-        ptp,
-        cmd_tx: cmd_tx.clone(),
-    };
+    let ctx =
+        MemberCtx { members: members.clone(), rate, clock_id, feeds: feeds.clone(), control: control.clone(), ptp, cmd_tx: cmd_tx.clone() };
 
     let task = tokio::spawn(async move {
         // Connect every receiver (sequential; each is ~1-3s of pairing/SETUP).
@@ -853,7 +1075,7 @@ pub fn start(
             // prevent. Letting the in-flight member finish is bounded by
             // AP2_CONNECT_TIMEOUT/AP2_SETUP_TIMEOUT and leaves a connection we can tear
             // down properly.
-            let connect = connect_one(name, *ip, clock_id, render_delay_ms, rate, &senders);
+            let connect = connect_one(name, *ip, clock_id, render_delay_ms, rate, &feeds);
             tokio::pin!(connect);
             let outcome = loop {
                 tokio::select! {
@@ -926,9 +1148,20 @@ pub fn start(
             let mut feedback_tick = tokio::time::interval(AP2_FEEDBACK_INTERVAL);
             feedback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut feedback_fails: HashMap<String, u32> = HashMap::new();
+            // The refresh rules (`refresh_sessions`): checked on a slow tick for the
+            // idle rule, and at once when the relay sees audio resume.
+            let mut refresh_tick = tokio::time::interval(REFRESH_CHECK_INTERVAL);
+            refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut stranded: HashMap<String, Instant> = HashMap::new();
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
+                    _ = refresh_tick.tick() => {
+                        refresh_sessions(&ctx, &sync_settings, &mut conns, &mut fwd_tasks, &mut stranded).await;
+                    }
+                    _ = ctx.feeds.resumed.notified() => {
+                        refresh_sessions(&ctx, &sync_settings, &mut conns, &mut fwd_tasks, &mut stranded).await;
+                    }
                     _ = feedback_tick.tick() => {
                         for name in feedback_round(&mut conns, &mut feedback_fails).await {
                             // The session is gone while we were still feeding it PCM: this
@@ -1017,6 +1250,83 @@ mod tests {
         // handed back: `Ap2Control` keeps the desired state and re-applies it on connect.
         assert_eq!(apply_command(&mut conns, Ap2Command::SetVolume { node_name: "ap2-dev-dusche".into(), volume: 0.4 }).await, None);
         assert_eq!(apply_command(&mut conns, Ap2Command::SetRenderDelay { node_name: "ap2-dev-dusche".into(), ms: 250 }).await, None);
+    }
+
+    const MIN: u64 = 60_000;
+
+    /// The idle rule: a session that has carried only silence for the limit — counted
+    /// from its start when it never carried audio — is due; one that played recently
+    /// is not; 0 switches the rule off.
+    #[test]
+    fn an_idle_session_is_refreshed_after_the_limit_and_not_before() {
+        // Started at 0, never audible.
+        assert_eq!(refresh_due(10 * MIN - 1, 0, 0, false, 10 * MIN, 30 * MIN), None);
+        assert_eq!(refresh_due(10 * MIN, 0, 0, false, 10 * MIN, 30 * MIN), Some(Refresh::Idle));
+        // Played until minute 55 of an hour-old session: silent for 5 min only.
+        assert_eq!(refresh_due(60 * MIN, 0, 55 * MIN, false, 10 * MIN, 30 * MIN), None);
+        assert_eq!(refresh_due(10 * MIN, 0, 0, false, 0, 30 * MIN), None, "0 = off");
+    }
+
+    /// The resume rule: audio resuming on a session past the age limit is due; on a
+    /// younger session it is not, and the idle rule cannot fire for a feed that is
+    /// audible right now.
+    #[test]
+    fn resuming_audio_refreshes_only_an_old_session() {
+        assert_eq!(refresh_due(31 * MIN, 0, 31 * MIN, true, 10 * MIN, 30 * MIN), Some(Refresh::Resume));
+        assert_eq!(refresh_due(29 * MIN, 0, 29 * MIN, true, 10 * MIN, 30 * MIN), None, "young session: keep it");
+        assert_eq!(refresh_due(31 * MIN, 0, 31 * MIN, true, 10 * MIN, 0), None, "0 = off");
+        assert_eq!(refresh_due(31 * MIN, 0, 31 * MIN, false, 10 * MIN, 30 * MIN), None, "no resume, no refresh");
+    }
+
+    /// Only a silence of at least `RESUME_AFTER_SILENCE` makes audio count as resuming,
+    /// so the gap between two tracks never rebuilds a session mid-playlist — and
+    /// silence is counted from the session's start.
+    #[test]
+    fn audio_resumes_only_after_a_real_pause() {
+        let gap = RESUME_AFTER_SILENCE.as_millis() as u64;
+        let a = FeedActivity::new(1_000);
+        assert!(!a.note_audible(1_000 + gap - 1), "music right after connect is not a resume");
+        assert!(!a.note_audible(1_000 + gap + 2_000), "a 2 s track gap is not a pause");
+        assert!(a.note_audible(1_000 + 3 * gap), "a pause longer than the threshold is");
+        assert!(a.resumed.load(Ordering::Relaxed));
+    }
+
+    /// The task consumes a resume note when it looks at it, so one resume causes at
+    /// most one refresh.
+    #[test]
+    fn a_resume_note_is_consumed_by_the_check() {
+        let feeds = Feeds::new();
+        let activity = Arc::new(FeedActivity::new(0));
+        activity.resumed.store(true, Ordering::Relaxed);
+        activity.audible_ms.store(31 * MIN, Ordering::Relaxed);
+        let (sender, _decoder) = LiveAudioDecoder::create_pair(AP2_RATE, 2, 4);
+        feeds.list.lock().unwrap().push(Feed { name: "ap2-dev-dusche".into(), sender, activity });
+        assert_eq!(feeds.due_refreshes(31 * MIN, 10 * MIN, 30 * MIN, |_| false), vec![("ap2-dev-dusche".to_string(), Refresh::Resume)]);
+        assert!(feeds.due_refreshes(31 * MIN, 10 * MIN, 30 * MIN, |_| false).is_empty());
+    }
+
+    /// A receiver the PTP watchdog can watch is never refreshed, by either rule, and its
+    /// resume note does not survive to fire once it stops being watched.
+    #[test]
+    fn a_receiver_that_answers_ptp_is_never_refreshed() {
+        let feeds = Feeds::new();
+        for name in ["ap2-dev-dusche", "ap2-dev-pioneer"] {
+            let activity = Arc::new(FeedActivity::new(0));
+            activity.resumed.store(true, Ordering::Relaxed);
+            let (sender, _decoder) = LiveAudioDecoder::create_pair(AP2_RATE, 2, 4);
+            feeds.list.lock().unwrap().push(Feed { name: name.into(), sender, activity });
+        }
+        let pioneer_watched = |n: &str| n == "ap2-dev-pioneer";
+        // Both are due both rules (silent 31 min, resumed on a 31 min old session).
+        assert_eq!(
+            feeds.due_refreshes(31 * MIN, 10 * MIN, 30 * MIN, pioneer_watched),
+            vec![("ap2-dev-dusche".to_string(), Refresh::Resume)]
+        );
+        // The Pioneer's resume note was consumed: unwatched now, it is only idle-due.
+        assert_eq!(
+            feeds.due_refreshes(31 * MIN, 10 * MIN, 30 * MIN, |_| false),
+            vec![("ap2-dev-dusche".to_string(), Refresh::Idle), ("ap2-dev-pioneer".to_string(), Refresh::Idle)]
+        );
     }
 
     /// The ALAC cookie's trailing four bytes are the sample rate, and the SETUP

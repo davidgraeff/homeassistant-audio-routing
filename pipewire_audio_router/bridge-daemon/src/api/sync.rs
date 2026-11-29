@@ -49,6 +49,12 @@ pub(crate) struct SyncSettingsInfo {
     /// be sent before a whole block exists. Sent so the UI can bound its own input
     /// instead of duplicating the arithmetic.
     pub(crate) opus_floor_min_ms: u32,
+    /// Minutes an AirPlay-2 session may carry only silence before it is rebuilt in the
+    /// background; 0 = never (routing/sync_settings.rs `DEFAULT_AP2_IDLE_REFRESH_MIN`).
+    pub(crate) ap2_idle_refresh_min: u32,
+    /// Session age in minutes past which audio resuming after a pause first gets a
+    /// fresh AirPlay-2 session; 0 = never.
+    pub(crate) ap2_max_session_age_min: u32,
 }
 
 /// What one running group's sendspin server is streaming at right now.
@@ -121,19 +127,24 @@ pub(crate) fn lead_floor(state: &AppState) -> (u32, Vec<LeadFloorSource>) {
     (sources.first().map(|s| s.required_ms).unwrap_or(0), sources)
 }
 
+/// Every field is optional, so a client can change one setting without restating the
+/// others; an absent field is left as it is.
 #[derive(Deserialize)]
 pub(crate) struct SetSyncSettingsRequest {
-    pub(crate) group_lead_ms: u32,
-    /// Optional so a UI can change the group lead alone (and so an older client keeps
-    /// working); absent leaves the Opus floor as it is.
+    #[serde(default)]
+    pub(crate) group_lead_ms: Option<u32>,
     #[serde(default)]
     pub(crate) opus_floor_ms: Option<u32>,
+    #[serde(default)]
+    pub(crate) ap2_idle_refresh_min: Option<u32>,
+    #[serde(default)]
+    pub(crate) ap2_max_session_age_min: Option<u32>,
 }
 
 pub(crate) async fn get_sync_settings(State(state): State<AppState>) -> Json<SyncSettingsInfo> {
-    let (configured, opus_floor_ms) = {
+    let (configured, opus_floor_ms, ap2_idle_refresh_min, ap2_max_session_age_min) = {
         let ss = state.sync_settings.lock_recover();
-        (ss.group_lead_ms(), ss.opus_floor_ms())
+        (ss.group_lead_ms(), ss.opus_floor_ms(), ss.ap2_idle_refresh_min(), ss.ap2_max_session_age_min())
     };
     let (floor, sources) = lead_floor(&state);
     let running: Vec<RunningLead> =
@@ -147,21 +158,47 @@ pub(crate) async fn get_sync_settings(State(state): State<AppState>) -> Json<Syn
         group_lead_floor_sources: sources,
         opus_floor_ms,
         opus_floor_min_ms: crate::outputs::sendspin::codec::opus_floor_lower_bound_ms("opus"),
+        ap2_idle_refresh_min,
+        ap2_max_session_age_min,
     })
 }
 
 pub(crate) async fn set_sync_settings(State(state): State<AppState>, Json(req): Json<SetSyncSettingsRequest>) -> OpResult {
-    {
+    let persist = |r: anyhow::Result<()>| r.map_err(|e| ApiError::internal(format!("failed to persist: {e}")));
+    let refresh_message = {
         let mut ss = state.sync_settings.lock_recover();
-        if let Err(e) = ss.set_group_lead_ms(req.group_lead_ms) {
-            return Err(ApiError::internal(format!("failed to persist: {e}")));
+        if let Some(ms) = req.group_lead_ms {
+            persist(ss.set_group_lead_ms(ms))?;
         }
         if let Some(ms) = req.opus_floor_ms {
-            if let Err(e) = ss.set_opus_floor_ms(ms) {
-                return Err(ApiError::internal(format!("failed to persist: {e}")));
-            }
+            persist(ss.set_opus_floor_ms(ms))?;
         }
-    }
+        if let Some(min) = req.ap2_idle_refresh_min {
+            persist(ss.set_ap2_idle_refresh_min(min))?;
+        }
+        if let Some(min) = req.ap2_max_session_age_min {
+            persist(ss.set_ap2_max_session_age_min(min))?;
+        }
+        // Read back rather than echoed, so the message shows the clamped values. Running
+        // groups read them on their next check; nothing restarts.
+        (req.ap2_idle_refresh_min.is_some() || req.ap2_max_session_age_min.is_some()).then(|| {
+            let off_or_min = |m: u32| if m == 0 { "off".to_string() } else { format!("{m} min") };
+            format!(
+                "AirPlay session refresh: idle {}, on resume after {}",
+                off_or_min(ss.ap2_idle_refresh_min()),
+                off_or_min(ss.ap2_max_session_age_min())
+            )
+        })
+    };
+    let Some(group_lead_ms) = req.group_lead_ms else {
+        // No lead change, so none of the re-arm work below applies — but a new Opus
+        // floor still needs the reconciler to pick it up.
+        if req.opus_floor_ms.is_some() {
+            let _ = state.changes.send(());
+        }
+        let parts: Vec<String> = req.opus_floor_ms.map(|_| "Opus floor saved".to_string()).into_iter().chain(refresh_message).collect();
+        return ok(if parts.is_empty() { "nothing to change".to_string() } else { parts.join("; ") });
+    };
     // Let this pass apply a LOWER send-ahead as well as a higher one. A send-ahead
     // normally only ratchets up (it is a high-water mark, so an incidental drop doesn't
     // reconnect every speaker for a few ms of latency) — but a user who just typed a
@@ -175,17 +212,17 @@ pub(crate) async fn set_sync_settings(State(state): State<AppState>, Json(req): 
     // The daemon raises the lead to the device-reported floor regardless, so a value
     // below it is stored but not used — say so rather than letting the UI imply it took.
     let (floor, sources) = lead_floor(&state);
-    let effective = req.group_lead_ms.max(floor);
+    let effective = group_lead_ms.max(floor);
     let mut message = match sources.first() {
-        Some(top) if floor > req.group_lead_ms && top.reason == "reported" => format!(
+        Some(top) if floor > group_lead_ms && top.reason == "reported" => format!(
             "group lead set to {} ms, but {} ms is used — '{}' asks for that much buffer with {}",
-            req.group_lead_ms, floor, top.name, top.codec
+            group_lead_ms, floor, top.name, top.codec
         ),
-        Some(top) if floor > req.group_lead_ms => format!(
+        Some(top) if floor > group_lead_ms => format!(
             "group lead set to {} ms, but {} ms is used — {} needs that much head start to decode in time on '{}'",
-            req.group_lead_ms, floor, top.codec, top.name
+            group_lead_ms, floor, top.codec, top.name
         ),
-        _ => format!("group lead set to {} ms", req.group_lead_ms),
+        _ => format!("group lead set to {} ms", group_lead_ms),
     };
     // Only mention the cost when there is one: a group whose requirement is unchanged
     // stays exactly as it is, re-arm or no re-arm.
@@ -194,6 +231,10 @@ pub(crate) async fn set_sync_settings(State(state): State<AppState>, Json(req): 
         message.push_str(&format!(
             " — {rearmed} group(s) restart to apply it, so each speaker reconnects (a few seconds of silence per speaker)"
         ));
+    }
+    if let Some(refresh) = refresh_message {
+        message.push_str("; ");
+        message.push_str(&refresh);
     }
     ok(message)
 }

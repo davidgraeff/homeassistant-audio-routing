@@ -162,6 +162,42 @@ struct SyncConfig {
     /// an opt-in that was already refused isn't re-probed on every connect.
     #[serde(default)]
     ap2_rate_cap: BTreeMap<String, u32>,
+    /// Minutes an AirPlay-2 session may carry only silence before it is rebuilt in the
+    /// background (see [`DEFAULT_AP2_IDLE_REFRESH_MIN`]). 0 = never.
+    #[serde(default = "default_ap2_idle_refresh_min")]
+    ap2_idle_refresh_min: u32,
+    /// Session age in minutes past which audio resuming after a pause first gets a fresh
+    /// session (see [`DEFAULT_AP2_MAX_SESSION_AGE_MIN`]). 0 = never.
+    #[serde(default = "default_ap2_max_session_age_min")]
+    ap2_max_session_age_min: u32,
+}
+
+/// Default for the AirPlay-2 **idle refresh**: a session that has carried nothing but
+/// silence for this many minutes is rebuilt while nobody can hear it.
+///
+/// A receiver can sit on a long-lived session that every check calls healthy —
+/// `GET /info` answers, the keepalive is acknowledged, its own status says "playing" —
+/// and still render nothing once real audio arrives. Nothing on the wire tells that
+/// state apart from a working one, so the remedy is to not let a session get old while
+/// idle: music that starts after a pause lands on a session at most this old, with no
+/// rebuild in its way.
+pub const DEFAULT_AP2_IDLE_REFRESH_MIN: u32 = 10;
+
+/// Default for the AirPlay-2 **resume refresh**: when audio resumes after a pause on a
+/// session older than this many minutes, the session is rebuilt first. The safety net
+/// for a pause too short for the idle refresh to have run; it costs one rebuild at the
+/// start of the music.
+pub const DEFAULT_AP2_MAX_SESSION_AGE_MIN: u32 = 30;
+
+/// Largest value either AirPlay-2 refresh setting accepts: one day.
+pub const AP2_REFRESH_MAX_MIN: u32 = 24 * 60;
+
+fn default_ap2_idle_refresh_min() -> u32 {
+    DEFAULT_AP2_IDLE_REFRESH_MIN
+}
+
+fn default_ap2_max_session_age_min() -> u32 {
+    DEFAULT_AP2_MAX_SESSION_AGE_MIN
 }
 
 /// One output's measured **band split**: how much later its 1.5 kHz burst arrives
@@ -309,6 +345,8 @@ impl Default for SyncConfig {
             sendspin_codec: BTreeMap::new(),
             ap2_rate_cap: BTreeMap::new(),
             align_band_split: BTreeMap::new(),
+            ap2_idle_refresh_min: DEFAULT_AP2_IDLE_REFRESH_MIN,
+            ap2_max_session_age_min: DEFAULT_AP2_MAX_SESSION_AGE_MIN,
         }
     }
 }
@@ -356,6 +394,27 @@ impl SyncSettings {
     pub fn set_opus_floor_ms(&mut self, ms: u32) -> anyhow::Result<()> {
         let lower = crate::outputs::sendspin::codec::opus_floor_lower_bound_ms("opus");
         self.config.opus_floor_ms = ms.clamp(lower, 5000);
+        self.persist()
+    }
+
+    /// Minutes of silence after which an AirPlay-2 session is rebuilt; 0 = never.
+    pub fn ap2_idle_refresh_min(&self) -> u32 {
+        self.config.ap2_idle_refresh_min
+    }
+
+    pub fn set_ap2_idle_refresh_min(&mut self, min: u32) -> anyhow::Result<()> {
+        self.config.ap2_idle_refresh_min = min.min(AP2_REFRESH_MAX_MIN);
+        self.persist()
+    }
+
+    /// Session age in minutes past which resuming audio gets a fresh AirPlay-2 session;
+    /// 0 = never.
+    pub fn ap2_max_session_age_min(&self) -> u32 {
+        self.config.ap2_max_session_age_min
+    }
+
+    pub fn set_ap2_max_session_age_min(&mut self, min: u32) -> anyhow::Result<()> {
+        self.config.ap2_max_session_age_min = min.min(AP2_REFRESH_MAX_MIN);
         self.persist()
     }
 
@@ -698,6 +757,25 @@ mod tests {
         assert_eq!(s.sendspin_delays().len(), 1);
         s.set_sendspin_delay("sendspin-dev-bath", 0).unwrap();
         assert!(s.sendspin_delays().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The AirPlay-2 session refresh is on by default — including for a store written
+    /// before the setting existed, which is every installed one — and 0 switches each
+    /// rule off on its own.
+    #[test]
+    fn ap2_session_refresh_defaults_on_and_zero_turns_it_off() {
+        let path = temp_path("ap2-refresh");
+        std::fs::write(&path, r#"{"group_lead_ms": 180}"#).unwrap();
+        let mut s = SyncSettings::load(&path).unwrap();
+        assert_eq!(s.ap2_idle_refresh_min(), DEFAULT_AP2_IDLE_REFRESH_MIN);
+        assert_eq!(s.ap2_max_session_age_min(), DEFAULT_AP2_MAX_SESSION_AGE_MIN);
+
+        s.set_ap2_idle_refresh_min(0).unwrap();
+        s.set_ap2_max_session_age_min(100_000).unwrap();
+        let reloaded = SyncSettings::load(&path).unwrap();
+        assert_eq!(reloaded.ap2_idle_refresh_min(), 0, "0 must survive a reload, not fall back to the default");
+        assert_eq!(reloaded.ap2_max_session_age_min(), AP2_REFRESH_MAX_MIN, "clamped to one day");
         let _ = std::fs::remove_file(&path);
     }
 }

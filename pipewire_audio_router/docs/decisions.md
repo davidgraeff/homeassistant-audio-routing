@@ -152,6 +152,45 @@ actually *sweepable* by ear — which is what the alignment panel's AP2 support
 relies on. The persisted value is still used as the initial delay on the next real
 (membership/rate) reconnect.
 
+## AirPlay-2 sessions are refreshed, not trusted forever
+
+Decided 2026-11-28, after the Yamaha WX-021 ("Dusche") played nothing when music was
+routed to it. Every signal said healthy: `GET /info` answered in 12 ms, the RTSP keepalive
+was acknowledged, the receiver's own MusicCast status said power on / input AirPlay /
+playing, and ~1.1 KB ALAC packets were going out. Its session was days old and had carried
+only silence until then. A `resync` (fresh session, same everything else) played at once.
+
+Nothing observable told the dead session from a live one — the output level in the
+routing view is our own meter (fed only while the UI is open), and the receiver answers our
+gPTP on 319/320 with ICMP port-unreachable *while playing* too, so neither is a detector.
+So the remedy is preventive, in `outputs/ap2/server.rs`, with two rules:
+
+- **Idle refresh** (`ap2_idle_refresh_min`, default 10): a session that has carried only
+  silence that long is rebuilt while nobody can hear it. Music after a long pause then
+  lands on a session at most 10 minutes old, with nothing in its way.
+- **Resume refresh** (`ap2_max_session_age_min`, default 30): audio resuming after at least
+  15 s of silence on a session older than that is given a fresh session first. The 15 s
+  keep the gap between two tracks from ever qualifying.
+
+"Audible" is judged in the RT relay on what each receiver is actually sent (announcement
+mixed in), as a peak above −66 dBFS; the relay stamps it in atomics and wakes the group
+task on a resume, so the resume rule does not wait for the 15 s check. A refresh goes ahead
+only when the receiver answers `GET /info` — tearing down a maybe-deaf session to a
+receiver that cannot take a new one would turn "maybe" into "certainly" — and a refresh
+that fails is retried every 30 s, because a detached member is no longer streamed to and
+so neither the keepalive nor the PTP watchdog would look at it again.
+
+**Receivers that answer our gPTP are exempt.** A two-way receiver (Pioneer VSX-934,
+~7 `Delay_Req`/s, also while it carries only silence) shows a broken session as a lost
+clock lock, which the PTP watchdog (`outputs/ap2/liveness.rs`) already rebuilds within
+~30 s. Refreshing it too cost it a 3.3 s rebuild every 10 min and covered no failure seen
+on it. The exemption starts once the receiver has answered in this daemon's lifetime, so a
+freshly started daemon refreshes everything until it knows.
+
+The trade was the user's: a short start when routing music matters, music at all matters
+more. The resume rebuild is ~0.4 s on a receiver that answers TEARDOWN and ~1.4 s on one
+that does not (the WX-021 lets the 1 s release budget run out).
+
 ## Sample-rate harmonization: no steady Rust resampling; the graph carries rate conversion
 
 Decided 2026-07-26: **no resampling on the steady hot path — the PipeWire

@@ -56,7 +56,7 @@ handler name, which is the authoritative place to check the exact body shape.
 | `GET` | `/api/nodes` | raw PipeWire node/port snapshot |
 | `GET` | `/api/status` | daemon status summary (`get_status`) |
 | `GET`/`PUT` | `/api/settings` | daemon settings (`get_settings` / `set_settings`) |
-| `GET`/`PUT` | `/api/sync/settings` | group lead + Opus send-ahead floor (`get_sync_settings` / `set_sync_settings`) |
+| `GET`/`PUT` | `/api/sync/settings` | group lead, Opus send-ahead floor, AirPlay-2 session refresh (`get_sync_settings` / `set_sync_settings`) |
 | `GET` | `/api/outputs` | your outputs (adopted) + live state |
 | `GET` | `/api/outputs/discovered` | devices discovery is offering |
 | `POST` | `/api/outputs/{node_name}/adopt` | add a discovered device (for `pwsink`, this pairs it) |
@@ -718,10 +718,11 @@ name; `PUT` sets one entry. A delay edit is applied without restarting the group
 server — see [`/api/sync/settings`](#getput-apisyncsettings) for the group-wide lead.
 
 ### `GET`/`PUT` `/api/sync/settings`
-The two group-wide sendspin timing knobs.
+The group-wide sendspin timing knobs, and the AirPlay-2 session refresh. Every field of
+the `PUT` is optional; an absent one is left as it is.
 
 ```json
-{ "group_lead_ms": 180, "opus_floor_ms": 40 }
+{ "group_lead_ms": 180, "opus_floor_ms": 40, "ap2_idle_refresh_min": 10, "ap2_max_session_age_min": 30 }
 ```
 
 * **`group_lead_ms`** — the head start every group gets, over what its members ask for.
@@ -736,6 +737,22 @@ The two group-wide sendspin timing knobs.
   reports its own `min_buffer_ms` overrides it. Optional in the `PUT`, which leaves it
   unchanged. Clamped at the Opus block size (20 ms at 48 kHz) — nothing is sent before a
   whole block exists.
+* **`ap2_idle_refresh_min`** — an AirPlay-2 session that has carried only silence for this
+  many minutes is rebuilt in the background, so music after a long pause starts on a
+  young session with no rebuild in its way. Default **10**, `0` = never.
+* **`ap2_max_session_age_min`** — when audio resumes after at least 15 s of silence on a
+  session older than this many minutes, that receiver's session is rebuilt first, which
+  costs the start of the music a fraction of a second (up to ~1.4 s on a receiver that
+  ignores TEARDOWN). Default **30**, `0` = never.
+
+  Both exist because a receiver can sit on a long-lived session that every check calls
+  healthy and still render nothing (see
+  [decisions.md](../pipewire_audio_router/docs/decisions.md#airplay-2-sessions-are-refreshed-not-trusted-forever)).
+  Neither applies to a receiver that answers our gPTP (`ptp_responsive: true` in `/api/outputs`):
+  the PTP watchdog already rebuilds a broken session there.
+  A refresh only happens when the receiver answers `GET /info` first, touches no
+  groupmate, and is read live — changing either value restarts nothing. Clamped to one
+  day.
 
 A group's send-ahead is `max(group_lead_ms, largest member requirement)`, where a
 member's requirement is its reported `min_buffer_ms` (else its codec's floor) plus its
