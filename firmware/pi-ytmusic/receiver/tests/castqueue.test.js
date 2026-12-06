@@ -34,6 +34,12 @@ test('the neighbours come from the list the phone sent, without asking YouTube',
   assert.deepEqual(catalogue.asked, []);
 });
 
+test("a neighbour carries the list's params and ctt, so the phone is told about it like any other entry", async () => {
+  const target = { id: 'vid00000001', client: MUSIC, context: { playlistId: 'LM', index: 0, params: 'wAEB', ctt: 'T0K' } };
+  const r = await handler.getPreviousNextVideos(target, { id: 'LM', videoIds: ids });
+  assert.deepEqual(r.next.context, { playlistId: 'LM', params: 'wAEB', ctt: 'T0K', index: 1 });
+});
+
 test('a song listed twice is placed by its own index, not its first appearance', async () => {
   const twice = [ 'vid00000001', 'vid00000002', 'vid00000001', 'vid00000004' ];
   const r = await handler.getPreviousNextVideos(video('vid00000001', 2), { id: 'PLmine', videoIds: twice });

@@ -88,6 +88,8 @@ export default class YtdlpDaemon extends EventEmitter {
   #jscPreprocessedCache;
   /** What the running daemon answers besides `resolve` — from its `ping`. */
   #ops = new Set();
+  /** The yt-dlp version the running daemon loaded — from its `ping`; null until then. */
+  #version = null;
 
   #respawnDelayMs;
 
@@ -116,6 +118,43 @@ export default class YtdlpDaemon extends EventEmitter {
   /** Whether this daemon has failed often enough that callers should stop waiting for it. */
   get abandoned() {
     return this.#giveUp;
+  }
+
+  /**
+   * The yt-dlp version the running process imported. Not necessarily the installed one:
+   * an upgrade on disk (`run.sh` at boot, the admin page) reaches the daemon only through
+   * a restart.
+   */
+  get version() {
+    return this.#version;
+  }
+
+  /**
+   * Restart on request: a fresh process, which also imports whatever yt-dlp is installed
+   * now. Counts as asked-for, so it neither delays the respawn nor brings the give-up
+   * closer — and it clears an earlier give-up, because asking for one is the operator
+   * saying "try again".
+   */
+  restart(reason) {
+    if (this.#shuttingDown) {
+      return false;
+    }
+    this.#logger.info(`[ytdlpd] restarting: ${reason}`);
+    this.#giveUp = false;
+    this.#respawns = 0;
+    this.#restartPending = true;
+    if (this.#proc && this.#proc.exitCode === null) {
+      this.#escalating = true;
+      this.#proc.kill('SIGTERM');
+    }
+    else {
+      // Not running at all (it was given up on): nothing will respawn it, so start it.
+      this.start().catch((e) => {
+        this.#restartPending = false;
+        this.#logger.error(`[ytdlpd] restart failed: ${e.message}`);
+      });
+    }
+    return true;
   }
 
   /** The labels the daemon knows, so `resolver.js` can only ask for modes it has. */
@@ -219,6 +258,7 @@ export default class YtdlpDaemon extends EventEmitter {
     await this.#connectWithRetry();
     const hello = await this.request({ op: 'ping' }, 10000);
     this.#ops = new Set(hello.ops ?? []);
+    this.#version = hello.version ?? null;
     this.#readyAt = Date.now();
     this.#restartPending = false;
     this.#logger.info(

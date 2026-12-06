@@ -99,6 +99,8 @@
     border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text);
   }
   label { font-size: 0.9rem; }
+  input[type=range] { flex: 1 1 14rem; max-width: 22rem; accent-color: var(--primary); }
+  .vol-value { font-variant-numeric: tabular-nums; min-width: 3.2rem; font-weight: 600; }
   pre {
     background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
     padding: 10px 12px; overflow-x: auto; font-size: 0.82rem; margin: 8px 0;
@@ -119,6 +121,27 @@
   .msg pre { margin: 8px 0 0; background: color-mix(in srgb, var(--text) 6%, transparent); }
   [hidden] { display: none !important; }
   details summary { cursor: pointer; color: var(--muted); font-size: 0.86rem; }
+
+  /* activity list: newest first, one grid row per entry */
+  ol.activity { list-style: none; padding: 0; margin: 10px 0 0; max-height: 28rem; overflow-y: auto; }
+  ol.activity li {
+    display: grid; grid-template-columns: 4.8rem 7.6rem minmax(0, 1fr); gap: 1px 10px;
+    margin: 0; padding: 6px 2px; border-top: 1px solid var(--border); font-size: 0.86rem;
+  }
+  .act-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .act-src { color: var(--muted); font-size: 0.78rem; padding-top: 1px; }
+  .act-text { overflow-wrap: anywhere; }
+  .act-detail { grid-column: 3; color: var(--muted); font-size: 0.8rem; overflow-wrap: anywhere; }
+  li.command .act-text { font-weight: 600; }
+  li.command .act-src { color: var(--primary); font-weight: 600; }
+  li.ok .act-text::before { content: "✓ "; color: var(--success); font-weight: 700; }
+  li.warn .act-text { color: #a06a00; }
+  li.error .act-text { color: var(--error); font-weight: 600; }
+  @media (prefers-color-scheme: dark) { li.warn .act-text { color: var(--warning); } }
+  @media (max-width: 520px) {
+    ol.activity li { grid-template-columns: auto minmax(0, 1fr); }
+    .act-text, .act-detail { grid-column: 1 / -1; }
+  }
 </style>
 </head>
 <body>
@@ -127,6 +150,18 @@
     <h1>YouTube Music Cast Receiver</h1>
     <p id="subtitle">Loading…</p>
   </header>
+
+  <!-- 0. what just happened ------------------------------------------------ -->
+  <section>
+    <h2>Activity <span id="act-pill" class="pill unknown">connecting…</span></h2>
+    <p class="small muted">
+      Commands from the phone and from Home Assistant as they arrive, and what came of
+      each — newest first. A skipped song says why in the line below it. Kept in memory
+      since the add-on last started.
+    </p>
+    <ol id="act-list" class="activity"></ol>
+    <p id="act-empty" class="small muted">Nothing yet — cast something from YouTube Music.</p>
+  </section>
 
   <!-- 1. the audio route ------------------------------------------------- -->
   <section>
@@ -244,6 +279,34 @@
       phone and receiver have to be on the same network — discovery is multicast.
     </p>
     <dl id="recv-facts"></dl>
+
+    <h3>Volume</h3>
+    <div class="row" id="vol-row">
+      <input type="range" id="vol" min="0" max="100" step="1" aria-label="Receiver volume">
+      <span class="vol-value" id="vol-value">–</span>
+      <label><input type="checkbox" id="vol-mute"> Mute</label>
+    </div>
+    <p class="small muted">
+      The receiver's own level, the one the phone's volume buttons move (at least 5 per
+      press); a change here shows on the phone too. It applies before the router, so it
+      scales every speaker YouTube Music plays on — each speaker's own volume is the
+      router's.
+    </p>
+
+    <h3>Repair</h3>
+    <p class="small muted">
+      If songs are skipped while phone and route are fine, the Activity list says why.
+      <b>Reset resolver</b> drops every cached stream URL and YouTube session and restarts
+      yt-dlp; the song that plays keeps playing. <b>Update yt-dlp</b> installs the newest
+      yt-dlp — YouTube breaks old versions every few weeks — and loads it.
+      <b>Restart add-on</b> restarts everything, which stops playback.
+    </p>
+    <div class="row">
+      <button id="m-reset" class="secondary">Reset resolver</button>
+      <button id="m-update" class="secondary">Update yt-dlp</button>
+      <button id="m-restart" class="danger">Restart add-on</button>
+    </div>
+    <div id="m-msg" class="msg" hidden></div>
   </section>
 
   <p class="small muted" id="footer"></p>
@@ -433,9 +496,12 @@ function renderReceiver(s) {
     [ 'Phone connected', r.sender ? r.sender.name : 'no' ],
     [ 'Playing', playing ? `${p.title ?? 'unknown title'} (${p.state}${p.position_ms !== null ? `, ${ms(p.position_ms)}` : ''})` : p.state ],
     [ 'Audio sink', sinkLabel ],
-    [ 'yt-dlp', r.ytdlp_version ?? 'unknown' ],
+    [ 'yt-dlp', ytdlpFact(s.maintenance, r.ytdlp_version) ],
+    [ 'yt-dlp updates', updatesFact(s.maintenance) ],
     [ 'Resolver', r.resolver_daemon ? 'long-lived yt-dlp' : 'one yt-dlp per track' ],
   ]);
+  renderMaintenance(s.maintenance);
+  renderVolume(r.volume);
 
   $('subtitle').textContent = `${r.device_name} · add-on ${r.version ?? 'dev'}`;
   $('footer').textContent = `Updated ${new Date().toLocaleTimeString()}`;
@@ -554,6 +620,220 @@ $('copy-cmd').addEventListener('click', async () => {
   setTimeout(() => { $('copy-cmd').textContent = 'Copy command'; }, 1500);
 });
 
+// --- volume ----------------------------------------------------------------
+
+/** When the slider was last touched here; a refresh does not move it for a moment after. */
+let volumeTouched = 0;
+
+function renderVolume(v) {
+  $('vol-row').hidden = !v;
+  if (!v || Date.now() - volumeTouched < 3000) {
+    return;
+  }
+  $('vol').value = v.level;
+  $('vol-value').textContent = v.muted ? 'muted' : `${v.level} %`;
+  $('vol-mute').checked = !!v.muted;
+}
+
+async function sendVolume(body) {
+  volumeTouched = Date.now();
+  const { status, body: answer } = await api('api/volume', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (status === 200) {
+    volumeTouched = 0;
+    renderVolume(answer.volume);
+  }
+  await pollActivity();
+}
+
+$('vol').addEventListener('input', () => {
+  volumeTouched = Date.now();
+  $('vol-value').textContent = `${$('vol').value} %`;
+});
+// Sent on release, not on every step of a drag: each one is a message to the phone too.
+$('vol').addEventListener('change', () => void sendVolume({ level: Number($('vol').value) }));
+$('vol-mute').addEventListener('change', () => void sendVolume({ muted: $('vol-mute').checked }));
+
+// --- repair ----------------------------------------------------------------
+
+function ytdlpFact(m, installed) {
+  const version = m?.ytdlp_installed ?? installed ?? 'unknown';
+  if (m?.ytdlp_loaded && m.ytdlp_loaded !== version) {
+    return `${version} installed — the resolver still runs ${m.ytdlp_loaded} (Reset resolver loads it)`;
+  }
+  return version;
+}
+
+function updatesFact(m) {
+  if (!m?.can_update_ytdlp) {
+    return null;
+  }
+  const schedule = m.auto_update_hours ? `every ${m.auto_update_hours} h and at start` : 'at start, and with the button below';
+  const last = m.last_update;
+  if (!last) {
+    return schedule;
+  }
+  const outcome = !last.ok ? `failed (${last.error ?? 'see the activity list'})`
+    : last.before !== last.after ? `${last.before} → ${last.after}` : 'already current';
+  return `${schedule}; last ${last.automatic ? 'automatic ' : ''}update ${when(last.at)}: ${outcome}`;
+}
+
+function renderMaintenance(m) {
+  $('m-reset').hidden = !m?.can_reset_resolver;
+  $('m-update').hidden = !m?.can_update_ytdlp;
+  $('m-restart').hidden = !m?.can_restart;
+  if (m?.updating_ytdlp && !$('m-update').disabled) {
+    $('m-update').disabled = true;
+    $('m-update').textContent = 'Updating…';
+  }
+}
+
+$('m-reset').addEventListener('click', () => act($('m-reset'), async () => {
+  const { status, body } = await api('api/resolver/reset', { method: 'POST' });
+  message($('m-msg'), status === 200, status === 200
+    ? 'Resolver reset: the next song resolves from scratch.'
+    : `Reset failed: ${body.error ?? `HTTP ${status}`}`);
+  await pollActivity();
+}));
+
+$('m-update').addEventListener('click', () => act($('m-update'), async () => {
+  message($('m-msg'), true, 'Installing the newest yt-dlp — this takes a few seconds, longer on a Pi…');
+  const { status, body } = await api('api/ytdlp/update', { method: 'POST' });
+  if (status === 200) {
+    const changed = body.before !== body.after;
+    message($('m-msg'), true,
+      `${changed ? `yt-dlp updated: ${body.before} → ${body.after}.` : `yt-dlp ${body.after} is already the newest.`}`
+      + `${body.restarted ? ' The resolver was restarted to load it.' : ''}`);
+  }
+  else {
+    message($('m-msg'), false, `Update failed: ${body.error ?? `HTTP ${status}`}`, body.output);
+  }
+  await pollActivity();
+}));
+
+// Two clicks, because it stops the music: the first arms it for a few seconds.
+let restartArmed = null;
+$('m-restart').addEventListener('click', async () => {
+  const button = $('m-restart');
+  if (!restartArmed) {
+    button.textContent = 'Click again to restart';
+    restartArmed = setTimeout(() => {
+      restartArmed = null;
+      button.textContent = 'Restart add-on';
+    }, 4000);
+    return;
+  }
+  clearTimeout(restartArmed);
+  restartArmed = null;
+  button.disabled = true;
+  button.textContent = 'Restarting…';
+  const { status, body } = await api('api/restart', { method: 'POST' }).catch((e) => ({ status: 0, body: { error: e.message } }));
+  if (status === 202) {
+    message($('m-msg'), true, 'Restarting — this page reconnects by itself in about 20 seconds.');
+  }
+  else {
+    message($('m-msg'), false, `Restart failed: ${body.error ?? `HTTP ${status}`}`);
+  }
+  setTimeout(() => {
+    button.disabled = false;
+    button.textContent = 'Restart add-on';
+  }, 20000);
+});
+
+// --- activity ----------------------------------------------------------------
+
+const ACTIVITY_MS = 2000;
+const ACTIVITY_MAX = 300;
+const SOURCE_LABEL = { phone: 'Phone', 'home assistant': 'Home Assistant', 'admin page': 'This page', receiver: 'Receiver' };
+let activityAfter = 0;
+/** burst id -> its <li>, so a merged entry (a volume drag) replaces the line it continues. */
+const activityItems = new Map();
+let activityPolling = false;
+
+const clock = (at) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+function activityItem(e) {
+  const li = document.createElement('li');
+  li.className = e.level;
+  const cells = [
+    [ 'act-time', clock(e.at) ],
+    [ 'act-src', SOURCE_LABEL[e.source] ?? e.source ],
+    [ 'act-text', e.text ],
+  ];
+  for (const [ cls, value ] of cells) {
+    const span = document.createElement('span');
+    span.className = cls;
+    span.textContent = value;
+    li.append(span);
+  }
+  if (e.detail) {
+    const detail = document.createElement('span');
+    detail.className = 'act-detail';
+    detail.textContent = e.detail;
+    li.append(detail);
+  }
+  li.title = new Date(e.at).toLocaleString();
+  li.dataset.at = e.at;
+  li.dataset.level = e.level;
+  return li;
+}
+
+function renderActivityPill(reachable) {
+  if (!reachable) {
+    pill($('act-pill'), 'bad', 'receiver unreachable');
+    return;
+  }
+  const recent = Date.now() - 10 * 60 * 1000;
+  const failures = [ ...$('act-list').children ]
+    .filter((li) => li.dataset.level === 'error' && Number(li.dataset.at) >= recent).length;
+  if (failures) {
+    pill($('act-pill'), 'warn', `${failures} failure${failures === 1 ? '' : 's'} in 10 min`);
+  }
+  else {
+    pill($('act-pill'), 'ok', 'live');
+  }
+}
+
+async function pollActivity() {
+  if (activityPolling) {
+    return;
+  }
+  activityPolling = true;
+  try {
+    const { status, body } = await api(`api/activity?after=${activityAfter}`);
+    if (status !== 200) {
+      throw new Error(`HTTP ${status}`);
+    }
+    if ((body.last ?? 0) < activityAfter) {
+      // The receiver restarted: its numbering began again, and so does the list.
+      $('act-list').replaceChildren();
+      activityItems.clear();
+      activityAfter = 0;
+      activityPolling = false;
+      return pollActivity();
+    }
+    const list = $('act-list');
+    for (const e of body.entries ?? []) {
+      activityItems.get(e.burst)?.remove();
+      const li = activityItem(e);
+      activityItems.set(e.burst, li);
+      list.prepend(li);
+    }
+    while (list.children.length > ACTIVITY_MAX) {
+      list.lastElementChild.remove();
+    }
+    activityAfter = body.last ?? activityAfter;
+    $('act-empty').hidden = list.children.length > 0;
+    renderActivityPill(true);
+  }
+  catch {
+    renderActivityPill(false);
+  }
+  finally {
+    activityPolling = false;
+  }
+}
+
 // --- poll ------------------------------------------------------------------
 
 async function refresh() {
@@ -569,8 +849,9 @@ async function refresh() {
   }
 }
 
-await refresh();
+await Promise.all([ refresh(), pollActivity() ]);
 setInterval(refresh, REFRESH_MS);
+setInterval(pollActivity, ACTIVITY_MS);
 </script>
 </body>
 </html>

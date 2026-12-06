@@ -98,6 +98,14 @@ const DEFAULT_CLIENT_LADDER = [ 'web_embedded', 'web_safari', 'mweb' ];
 const DEFAULT_PLAYER_SKIP = 'webpage,initial_data';
 /** How long a video whose fast-path URL failed in mpv goes straight to yt-dlp. */
 const FAST_REFUSED_MS = 30 * 60 * 1000;
+/**
+ * A VISIONOS visitor younger than this is not suspected when a URL issued to it fails:
+ * that failure is the video's, and the retry goes to yt-dlp. An older visitor is the
+ * likelier cause (see `VisionOsResolver#forgetVisitor`), so the retry gets a fresh one.
+ */
+const FRESH_VISITOR_MS = 60 * 1000;
+/** Failure reasons kept, one per video, for the admin page's activity list. */
+const MAX_FAILURES = 50;
 
 export default class Resolver {
   #ytdlp;
@@ -115,7 +123,10 @@ export default class Resolver {
   #logger;
   /** Long-lived yt-dlp (ytdlp.js), or null to spawn one per track. */
   #daemon = null;
-  /** videoId -> { url, headers, expiresAt, fast } — headers are part of the answer, see #verify */
+  /**
+   * videoId -> { url, headers, expiresAt, fast, visitorAt, via } — headers are part of the
+   * answer, see #verify. `via` names the path that resolved it, for the activity list.
+   */
   #cache = new Map();
   /**
    * videoId -> when a fast-path URL for it was handed back by `invalidate`, i.e. passed
@@ -125,6 +136,8 @@ export default class Resolver {
   #fastRefused = new Map();
   /** videoId -> Promise, so a play racing its own prefetch waits instead of duplicating. */
   #inflight = new Map();
+  /** videoId -> why its last resolve failed, for the activity list (`failureFor`). */
+  #failures = new Map();
 
   constructor({ ytdlp, fast = null, cookies = null, jsRuntime = null, format = 'bestaudio/best',
     cipherUrl = null, cipherTimeout = 8, potUrl = null, cacheDir = null,
@@ -189,18 +202,53 @@ export default class Resolver {
       this.#cache.delete(videoId);
       return null;
     }
-    return { url: hit.url, headers: hit.headers };
+    return { url: hit.url, headers: hit.headers, via: hit.via ?? null };
   }
 
-  /** Drop a cached URL that turned out not to work. */
+  /**
+   * Drop a cached URL that turned out not to work.
+   *
+   * A VISIONOS URL also costs its visitor, when that visitor had been in use for a while:
+   * it is then the likelier culprit, and the retry this enables resolves through a fresh
+   * one instead of going straight to yt-dlp. Only a URL from a visitor fresh enough to be
+   * above suspicion sends the video to yt-dlp for FAST_REFUSED_MS.
+   */
   invalidate(videoId) {
-    if (this.#cache.get(videoId)?.fast) {
-      this.#fastRefused.set(videoId, Date.now());
-      while (this.#fastRefused.size > MAX_ENTRIES) {
-        this.#fastRefused.delete(this.#fastRefused.keys().next().value);
+    const hit = this.#cache.get(videoId);
+    if (hit?.fast) {
+      if (hit.visitorAt) {
+        this.#fast?.forgetVisitor?.(hit.visitorAt);
+      }
+      const visitorSuspect = !!hit.visitorAt && Date.now() - hit.visitorAt >= FRESH_VISITOR_MS;
+      if (visitorSuspect) {
+        this.#logger.info(`[resolver] ${videoId}'s VISIONOS URL did not play — trying a fresh visitor before yt-dlp`);
+      }
+      else {
+        this.#fastRefused.set(videoId, Date.now());
+        while (this.#fastRefused.size > MAX_ENTRIES) {
+          this.#fastRefused.delete(this.#fastRefused.keys().next().value);
+        }
       }
     }
     this.#cache.delete(videoId);
+  }
+
+  /** Why the last resolve of `videoId` failed, or null when it did not (or is unknown). */
+  failureFor(videoId) {
+    return this.#failures.get(videoId) ?? null;
+  }
+
+  /**
+   * Forget every resolved URL and every verdict, and start the fast path from a fresh
+   * visitor: what a restart of the receiver used to be needed for. The yt-dlp daemon is
+   * the caller's to restart (it has its own state, and its own restart).
+   */
+  reset() {
+    this.#cache.clear();
+    this.#fastRefused.clear();
+    this.#failures.clear();
+    this.#fast?.reset?.();
+    this.#logger.info('[resolver] reset: cached URLs and fast-path verdicts dropped, fresh visitor next');
   }
 
   /**
@@ -439,8 +487,9 @@ export default class Resolver {
             + `(${e.message})`);
           continue;
         }
-        this.#store(videoId, resolved);
-        return resolved;
+        this.#store(videoId, resolved, { via: attempt.label });
+        this.#failures.delete(videoId);
+        return { ...resolved, via: attempt.label };
       }
 
       // Restart only once the WHOLE ladder has produced unplayable URLs. Escalating on the
@@ -460,6 +509,11 @@ export default class Resolver {
     // reconstructed afterwards, and every post-mortem without a snapshot taken during one
     // has been guesswork.
     this.#daemon?.diagnose(videoId, lastError?.message ?? 'unknown');
+    this.#failures.delete(videoId);
+    this.#failures.set(videoId, lastError?.message ?? 'unknown');
+    while (this.#failures.size > MAX_FAILURES) {
+      this.#failures.delete(this.#failures.keys().next().value);
+    }
     throw lastError;
   }
 
@@ -494,8 +548,9 @@ export default class Resolver {
     this.#logger.info(
       `[resolver] resolved ${videoId} in ${((Date.now() - started) / 1000).toFixed(1)}s `
       + `via visionos (itag ${resolved.itag})`);
-    const answer = { url: resolved.url, headers: resolved.headers };
-    this.#store(videoId, answer, { fast: true });
+    const answer = { url: resolved.url, headers: resolved.headers, via: 'visionos' };
+    this.#store(videoId, answer, { fast: true, visitorAt: resolved.visitorAt ?? null, via: 'visionos' });
+    this.#failures.delete(videoId);
     return answer;
   }
 
@@ -592,11 +647,11 @@ export default class Resolver {
     });
   }
 
-  #store(videoId, { url, headers }, { fast = false } = {}) {
+  #store(videoId, { url, headers }, { fast = false, visitorAt = null, via = null } = {}) {
     // YouTube stamps its own lifetime into the URL; honour it rather than guessing.
     const m = /[?&]expire=(\d+)/.exec(url);
     const expiresAt = m ? (Number(m[1]) * 1000) - EXPIRY_MARGIN_MS : null;
-    this.#cache.set(videoId, { url, headers, expiresAt, fast });
+    this.#cache.set(videoId, { url, headers, expiresAt, fast, visitorAt, via });
     while (this.#cache.size > MAX_ENTRIES) {
       this.#cache.delete(this.#cache.keys().next().value);
     }

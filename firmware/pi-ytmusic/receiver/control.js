@@ -34,6 +34,7 @@
 
 import { createServer } from 'http';
 import { artworkUrl } from './metadata.js';
+import { NO_ACTIVITY, SOURCES } from './activity.js';
 
 /** Bumped when the wire format changes incompatibly; the router passes it on. */
 export const PROTOCOL = 1;
@@ -171,8 +172,10 @@ export class Controller {
   #history;
   #sender;
   #info;
+  #activity;
 
-  constructor({ player, catalogue = null, history = null, sender = () => null, info = {} }) {
+  constructor({ player, catalogue = null, history = null, sender = () => null, info = {}, activity = null }) {
+    this.#activity = activity ?? NO_ACTIVITY;
     this.#player = player;
     this.#catalogue = catalogue;
     this.#history = history;
@@ -221,6 +224,23 @@ export class Controller {
 
   /** One transport command. Returns whether the player accepted it. */
   async command(command, { position } = {}) {
+    const words = { play: 'Play', pause: 'Pause', play_pause: 'Play/pause', stop: 'Stop', next: 'Next song',
+      previous: 'Previous song', seek: `Seek to ${position} s`, clear: 'Clear the queue' };
+    this.#activity.command(SOURCES.HOME_ASSISTANT, words[command] ?? `Unknown command '${command}'`);
+    try {
+      const accepted = await this.#command(command, { position });
+      if (accepted === false) {
+        this.#activity.warn(`${words[command] ?? command}: the player did not accept it`, { source: SOURCES.HOME_ASSISTANT });
+      }
+      return accepted;
+    }
+    catch (e) {
+      this.#activity.error(`${words[command] ?? command} failed`, { source: SOURCES.HOME_ASSISTANT, detail: e.message });
+      throw e;
+    }
+  }
+
+  async #command(command, { position } = {}) {
     const p = this.#player;
     switch (command) {
       case 'play':
@@ -250,6 +270,22 @@ export class Controller {
   }
 
   async play(mediaId, mediaType = null) {
+    this.#activity.command(SOURCES.HOME_ASSISTANT, `Play ${mediaId}`);
+    try {
+      const result = await this.#play(mediaId, mediaType);
+      if (result?.title) {
+        this.#activity.info(`Home Assistant started “${result.title}”${result.length ? ` (${result.length} songs)` : ''}`,
+          { source: SOURCES.HOME_ASSISTANT });
+      }
+      return result;
+    }
+    catch (e) {
+      this.#activity.error(`Play ${mediaId} failed`, { source: SOURCES.HOME_ASSISTANT, detail: e.message });
+      throw e;
+    }
+  }
+
+  async #play(mediaId, mediaType = null) {
     const what = parseMediaId(mediaId, mediaType);
     if (!what) {
       throw new RequestError(400, `not something this receiver can play: '${mediaId}'`);

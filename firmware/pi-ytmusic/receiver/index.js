@@ -35,6 +35,8 @@ import CastQueueHandler from './castqueue.js';
 import Resolver from './resolver.js';
 import VisionOsResolver from './visionos.js';
 import YtdlpDaemon from './ytdlp.js';
+import YtdlpUpdater from './ytdlpupdate.js';
+import Activity, { SOURCES } from './activity.js';
 import { AlreadyRunningError } from './singleton.js';
 
 /** Interfaces that must never be advertised over DIAL. */
@@ -356,7 +358,22 @@ async function main() {
     logger: console,
   }).load();
 
-  const player = new MpvPlayer(mpv, metadata, resolver, { catalogue, history, cache, limit: playLimit });
+  // What the admin page lists live: every command, where it came from, and what came of it.
+  const activity = new Activity();
+
+  const player = new MpvPlayer(mpv, metadata, resolver, { catalogue, history, cache, limit: playLimit, activity });
+
+  // Keeps yt-dlp current (ytdlpupdate.js): the admin page's button, a check shortly after
+  // start that the daemon runs the installed version, and — when YTCR_YTDLP_AUTO_UPDATE_HOURS
+  // is set, as the add-on does — a periodic upgrade, because this process runs for weeks.
+  const updater = new YtdlpUpdater({
+    python,
+    ytdlp: process.env.YTCR_YTDL_PATH,
+    daemon: () => ytdlpDaemon,
+    activity,
+    autoUpdateHours: Number(process.env.YTCR_YTDLP_AUTO_UPDATE_HOURS || 0),
+    logger: console,
+  });
 
   const receiver = new YouTubeCastReceiver(player, {
     dial: {
@@ -377,6 +394,7 @@ async function main() {
   cache?.setLogger(receiver.logger);
   playLimit.setLogger(receiver.logger);
   history.setLogger(receiver.logger);
+  updater.setLogger(receiver.logger);
   metadata?.attach(mpv);
 
   /** The phone currently driving us, for the admin page to show. Kept from the
@@ -396,6 +414,7 @@ async function main() {
       yt_music: isYtMusic,
       since: Date.now(),
     };
+    activity.info(`Phone connected: ${sender.name}`, { source: SOURCES.PHONE, detail: sender.client?.name ?? null });
     receiver.logger.info(
       `[ytcr] sender connected: ${sender.name}` +
       `${sender.client?.name ? ` (${sender.client.name})` : ''}` +
@@ -403,7 +422,30 @@ async function main() {
   });
   receiver.on('senderDisconnect', (sender) => {
     connectedSender = null;
+    activity.info(`Phone disconnected: ${sender.name}`, { source: SOURCES.PHONE });
     receiver.logger.info(`[ytcr] sender disconnected: ${sender.name}`);
+  });
+  // What the phone is told when the receiver changes song by itself (a song ended, an
+  // unplayable one was skipped): the library sends `nowPlaying` with exactly these fields,
+  // and a phone that keeps showing the old song is otherwise impossible to tell apart from
+  // one that was never told. Changes a phone asked for carry its AID and are left out.
+  player.on('state', ({ AID, current, previous }) => {
+    if (!connectedSender || (AID !== undefined && AID !== null)) {
+      return;
+    }
+    const now = current?.queue?.current;
+    const was = previous?.queue?.current;
+    if (!now || (was && was.id === now.id && was.context?.index === now.context?.index
+      && previous.queue.id === current.queue.id)) {
+      return;
+    }
+    const c = now.context ?? {};
+    const title = catalogue.track(now.id)?.title;
+    activity.info(`Told the phone: now playing ${title ? `“${title}”` : now.id}`, {
+      detail: `nowPlaying ${now.id}, list ${c.playlistId ?? 'none'}, index ${c.index ?? 'none'}`
+        + `${c.params ? ', params' : ''}${c.ctt ? ', ctt' : ''}`,
+      videoId: now.id,
+    });
   });
   receiver.on('error', (error) => {
     receiver.logger.error('[ytcr] receiver error:', error);
@@ -428,6 +470,7 @@ async function main() {
     }
   }
   await receiver.start();
+  updater.start();
 
   // The admin page (admin.js): the RTP source on the router and the cookie jar,
   // which are the two things outside the phone's app that decide whether a cast is
@@ -466,6 +509,30 @@ async function main() {
       sender: () => connectedSender,
     },
     playLimit,
+    activity,
+    volume: { get: () => player.getVolume(), set: (v) => player.setVolume(v) },
+    maintenance: {
+      // What restarting the add-on did for the resolver, without stopping the song: the
+      // fast path's visitor, every cached URL and verdict, and the yt-dlp process.
+      resetResolver: resolver.enabled ? async () => {
+        resolver.reset();
+        const restarted = ytdlpDaemon?.restart('reset from the admin page') ?? false;
+        activity.ok('Resolver reset', { detail: `fresh VISIONOS visitor, cached URLs dropped${restarted ? ', yt-dlp restarted' : ''}` });
+      } : null,
+      updater,
+      loadedYtdlp: () => ytdlpDaemon?.version ?? null,
+      // Through the Supervisor, which only the add-on has (config.yaml `hassio_api`). The
+      // Pi's systemd unit restarts on exit, but that page is opt-in and has no button.
+      restartAddon: process.env.SUPERVISOR_TOKEN ? async () => {
+        const res = await fetch('http://supervisor/addons/self/restart', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${process.env.SUPERVISOR_TOKEN}` },
+        });
+        if (!res.ok) {
+          throw new Error(`the Supervisor answered HTTP ${res.status}`);
+        }
+      } : null,
+    },
     logger: receiver.logger,
   });
 
@@ -485,6 +552,7 @@ async function main() {
       player,
       catalogue,
       history,
+      activity,
       sender: () => connectedSender,
       info: { name: deviceName, rtpPort: Number(process.env.YTCR_RTP_PORT || 46001) },
     }),
@@ -512,6 +580,7 @@ async function main() {
     receiver.logger.info(`[ytcr] ${signal} — shutting down`);
     // First, so a page mid-refresh cannot hold the process open past its answer.
     admin?.close();
+    updater.stop();
     // Withdraws the announcement, so Home Assistant marks the source unavailable now
     // rather than when the router's TTL runs out.
     await control?.close().catch(() => {});

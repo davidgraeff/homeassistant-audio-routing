@@ -63,6 +63,8 @@ export default class AudioCache {
    */
   #pending = new Map();
   #chain = Promise.resolve();
+  /** videoId -> why its last download failed, e.g. "HTTP 403 at byte 0" (`failureFor`). */
+  #failures = new Map();
 
   constructor({ dir, maxBytes, logger = console }) {
     this.#dir = dir;
@@ -133,6 +135,15 @@ export default class AudioCache {
   }
 
   /**
+   * Why the last download of `videoId` failed, or null. The cache fetches the same URL
+   * mpv streams, at the same moment, so its HTTP status is the only one this side gets to
+   * see when mpv merely reports that the stream would not open.
+   */
+  failureFor(videoId) {
+    return this.#failures.get(videoId) ?? null;
+  }
+
+  /**
    * Download `url` for `videoId` in the background, unless it is cached or already on its
    * way. `headers` are the resolver's, which the URL is issued against. Never rejects.
    */
@@ -150,6 +161,11 @@ export default class AudioCache {
       .then(() => this.#entries.get(videoId)?.file ?? null)
       .catch((e) => {
         this.#logger.warn(`[audiocache] could not cache ${videoId}: ${e.message}`);
+        this.#failures.delete(videoId);
+        this.#failures.set(videoId, e.message);
+        while (this.#failures.size > MAX_PENDING * 4) {
+          this.#failures.delete(this.#failures.keys().next().value);
+        }
         return null;
       })
       .finally(() => this.#pending.delete(videoId));
@@ -232,6 +248,7 @@ export default class AudioCache {
     await out.close();
     await fs.promises.rename(part, file);
     this.#add(videoId, file, written, Date.now());
+    this.#failures.delete(videoId);
     this.#logger.info(`[audiocache] cached ${videoId} (${mib(written)} in ${((Date.now() - started) / 1000).toFixed(1)}s)`);
     await this.#evict();
   }

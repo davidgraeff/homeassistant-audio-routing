@@ -78,12 +78,14 @@ export default class VisionOsResolver {
   }
 
   /**
-   * `videoId` -> `{ url, headers, itag }`. Throws whenever the answer is not a plain,
-   * audio-only URL; the caller falls back to yt-dlp.
+   * `videoId` -> `{ url, headers, itag, visitorAt }`. Throws whenever the answer is not a
+   * plain, audio-only URL; the caller falls back to yt-dlp. `visitorAt` names the visitor
+   * the URL was issued to, for [`forgetVisitor`].
    */
   async resolve(videoId) {
     try {
       const visitorData = await this.#visitorData();
+      const visitorAt = this.#visitor.at;
       const response = await this.#post(
         `${PLAYER_URL}?prettyPrint=false&t=${nonce(12)}&id=${encodeURIComponent(videoId)}`,
         { ...this.#context(visitorData), videoId, cpn: nonce(16),
@@ -96,7 +98,7 @@ export default class VisionOsResolver {
       if (!format) {
         throw new Error('no plain audio-only format in the response');
       }
-      return { url: format.url, headers: { 'User-Agent': this.userAgent }, itag: format.itag };
+      return { url: format.url, headers: { 'User-Agent': this.userAgent }, itag: format.itag, visitorAt };
     }
     catch (e) {
       // Whatever went wrong, the next attempt starts from a fresh visitor: it costs
@@ -105,6 +107,32 @@ export default class VisionOsResolver {
       this.#visitor = null;
       throw e;
     }
+  }
+
+  /**
+   * A URL issued to the visitor of `visitorAt` resolved, passed the two-byte check, and
+   * then did not play. Drop that visitor if it is still the current one.
+   *
+   * The resolve itself succeeding is what made this necessary: a distrusted visitor still
+   * gets `/player` answers and URLs that serve two bytes, while every real download of
+   * them is refused with 403 — observed for hours on the add-on until a restart, which is
+   * all a fresh visitor needed. Only a failed *resolve* dropped the visitor before.
+   *
+   * Returns how old the visitor was in ms, or null when it had been replaced already.
+   */
+  forgetVisitor(visitorAt) {
+    if (!this.#visitor || this.#visitor.at !== visitorAt) {
+      return null;
+    }
+    const age = Date.now() - visitorAt;
+    this.#visitor = null;
+    this.#logger.info(`[visionos] dropping a visitor ${Math.round(age / 60000)} min old: a URL issued to it did not play`);
+    return age;
+  }
+
+  /** Drop the visitor unconditionally (the admin page's resolver reset). */
+  reset() {
+    this.#visitor = null;
   }
 
   async #visitorData() {

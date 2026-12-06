@@ -32,6 +32,7 @@
 
 import { Constants, Player } from 'yt-cast-receiver';
 import LocalQueue from './localqueue.js';
+import { NO_ACTIVITY, SOURCES } from './activity.js';
 
 const { PLAYER_STATUSES, CLIENTS } = Constants;
 /** The cast queue's events, i.e. "a phone changed what is queued". */
@@ -67,6 +68,17 @@ const PLAY_START_TIMEOUT_MS = 150000;
 const CACHE_RESCUE_MS = 3000;
 /** How often the auto-stop counts playing time (playlimit.js). Its limit is in hours. */
 const LIMIT_SAMPLE_MS = 30 * 1000;
+/**
+ * How long a phone's stop waits before it is written to the activity list. Choosing a song
+ * on the phone arrives as stop + play; written at once, every choice would read "Stop".
+ */
+const STOP_SETTLE_MS = 400;
+/**
+ * The smallest volume change a phone's button press makes. YouTube Music steps by 3, which
+ * on mpv's cubic volume curve is under 1 dB near the top — a press nobody hears. The
+ * level applied is reported back, so the phone's slider moves by this much too.
+ */
+const MIN_PHONE_VOLUME_STEP = 5;
 
 export default class MpvPlayer extends Player {
   #mpv;
@@ -101,10 +113,19 @@ export default class MpvPlayer extends Player {
   #loading = 0;
   /** Auto-stop after a maximum of continuous play (playlimit.js); absent means never. */
   #limit = null;
+  /** What the admin page lists: commands and their outcomes (activity.js). */
+  #activity = NO_ACTIVITY;
+  /** The cast-queue video `doPlay` last started, i.e. what is playing for the phone. */
+  #castPlaying = null;
+  /** A phone's stop not yet written to the activity list (see STOP_SETTLE_MS). */
+  #pendingStop = null;
+  /** The volume level a phone last asked for, for `#phoneVolume`. */
+  #phoneAsked = null;
 
   constructor(mpv, metadata = null, resolver = null,
-    { catalogue = null, history = null, cache = null, limit = null } = {}) {
+    { catalogue = null, history = null, cache = null, limit = null, activity = null } = {}) {
     super();
+    this.#activity = activity ?? NO_ACTIVITY;
     this.#mpv = mpv;
     this.#metadata = metadata;
     this.#resolver = resolver;
@@ -144,6 +165,9 @@ export default class MpvPlayer extends Player {
         // A single unplayable track must not end the session: log it and move on,
         // which is also what the phone's UI expects to happen.
         this.logger.error(`[MpvPlayer] playback error (${msg.file_error ?? 'unknown'}) — skipping to next`);
+        const playing = this.queue.current?.id ?? null;
+        this.#activity.error(`${this.#label(playing)} stopped with a playback error — skipping to the next song`,
+          { detail: msg.file_error ?? null, videoId: playing });
       }
       else {
         this.logger.info('[MpvPlayer] track ended — advancing queue');
@@ -190,6 +214,8 @@ export default class MpvPlayer extends Player {
     const { played_minutes: played } = this.#limit.describe();
     this.logger.info(`[MpvPlayer] ${Math.floor(played / 60)} h ${played % 60} min of continuous play — `
       + `stopping ${where} (maximum ${this.#limit.maxMinutes} min, set on the admin page)`);
+    this.#activity.info(`Auto-stop after ${Math.floor(played / 60)} h ${played % 60} min of continuous play`,
+      { detail: `stopped ${where}; the maximum is set on this page` });
     if (where === 'at the end of the song') {
       this.#local?.advance();
     }
@@ -206,9 +232,15 @@ export default class MpvPlayer extends Player {
     // buffering (~0.6 s) sit downstream of even that.
     const startedAt = Date.now();
     const since = (t) => ((Date.now() - t) / 1000).toFixed(1);
+    if (!this.#local) {
+      this.#castPlaying = video;
+    }
+    /** How this attempt got its audio, for the activity list; set once it is known. */
+    let how = null;
     const onRestart = () => {
       this.#mpv.off('playback-restart', onRestart);
       this.logger.info(`[MpvPlayer] ${video.id} audio flowing after ${since(startedAt)}s`);
+      this.#activity.ok(`Playing ${this.#label(video.id)}`, { detail: `sound after ${since(startedAt)} s, ${how}`, videoId: video.id });
     };
     this.#mpv.on('playback-restart', onRestart);
     const watchUrl = `https://www.youtube.com/watch?v=${video.id}`;
@@ -233,6 +265,9 @@ export default class MpvPlayer extends Player {
     }
     const prefetched = !!direct;
     const resolvedAt = Date.now();
+    how = file ? 'from the cache'
+      : direct ? `${wasPrefetched ? 'prefetched' : 'resolved'} via ${direct.via ?? 'yt-dlp'}`
+        : "resolved by mpv's own yt-dlp";
     const url = file ?? direct?.url ?? watchUrl;
     if (direct) {
       // Fetched alongside mpv's own stream, in fast ranges, so the next time is a file.
@@ -298,6 +333,7 @@ export default class MpvPlayer extends Player {
       catch (e) {
         if (!/invalid parameter/i.test(e.message)) {
           this.logger.error(`[MpvPlayer] loadfile failed: ${e.message}`);
+          this.#activity.error(`Could not play ${this.#label(video.id)}`, { detail: `mpv refused it: ${e.message}`, videoId: video.id });
           return false;
         }
         this.logger.debug('[MpvPlayer] loadfile 5-arg form rejected; trying the older 4-arg form');
@@ -306,6 +342,7 @@ export default class MpvPlayer extends Player {
         }
         catch (e2) {
           this.logger.error(`[MpvPlayer] loadfile failed: ${e2.message}`);
+          this.#activity.error(`Could not play ${this.#label(video.id)}`, { detail: `mpv refused it: ${e2.message}`, videoId: video.id });
           return false;
         }
       }
@@ -330,22 +367,31 @@ export default class MpvPlayer extends Player {
       // also a "direct" URL, so a URL that consistently fails to play would
       // recurse forever.
       this.#retriedFor = video.id;
+      let retry;
       if (file) {
         this.logger.warn(`[MpvPlayer] cached file for ${video.id} did not play — retrying once, streamed`);
         await this.#cache.remove(video.id);
+        retry = 'the cached file did not play — streaming it instead';
       }
       else if (await this.#cache?.ready(video.id, CACHE_RESCUE_MS)) {
         // The stream would not open (googlevideo's intermittent 503), but the copy fetched
         // in ranges alongside it made it: play that rather than resolve the song again.
         this.logger.warn(`[MpvPlayer] stream for ${video.id} did not play — retrying once, from the cached copy`);
+        retry = 'the stream did not open — playing the copy cached alongside it';
       }
       else {
         this.logger.warn(`[MpvPlayer] direct URL for ${video.id} did not play — retrying once`);
         this.#resolver?.invalidate(video.id);
+        retry = 'the stream did not open — resolving it again';
       }
+      this.#activity.warn(`${this.#label(video.id)}: ${retry}`, { detail: this.#failureReason(video.id), videoId: video.id });
       return this.doPlay(video, position);
     }
     this.#retriedFor = null;
+    if (!ok) {
+      this.#activity.error(`Could not play ${this.#label(video.id)}${this.#local ? '' : ' — skipping to the next song'}`,
+        { detail: this.#failureReason(video.id) ?? 'the stream did not open', videoId: video.id });
+    }
     if (!ok && !this.#local) {
       // Out of retries on a cast queue: move on, as the end-file handler would for a track
       // that broke while playing. (A local queue skips forward in #playLocalCurrentOrThrow.)
@@ -614,6 +660,10 @@ export default class MpvPlayer extends Player {
     if (this.#selfQueueUpdate) {
       return;
     }
+    this.#noteCastQueue(event);
+    if (event?.type === 'videoAdded') {
+      this.#keepPlayingThroughAdd();
+    }
     // A phone choosing something is somebody there: the auto-stop counts from here.
     if (CHOICE_EVENTS.has(event?.type)) {
       this.#limit?.reset();
@@ -628,6 +678,177 @@ export default class MpvPlayer extends Player {
       && this.#history?.record({ playlist_id: listId, origin: 'cast' })) {
       void this.#describeCast(listId);
     }
+  }
+
+  /**
+   * "Add to queue" on the phone must not change what plays.
+   *
+   * It arrives as a `setPlaylist` whose current entry is *not* the song playing (observed
+   * 2026-12-05: the added song started instead), and yt-cast-receiver answers any
+   * `setPlaylist` that moves the current entry with stop + play. So when the event says a
+   * video was added and the song this receiver is playing is still in the list, that song
+   * is made current again — synchronously, inside the event, before the library compares
+   * the queue before and after the message, so it sees no change and leaves playback
+   * alone. The neighbours were computed for the wrong entry and are refreshed afterwards.
+   */
+  #keepPlayingThroughAdd() {
+    const playing = this.#castPlaying;
+    const active = [ PLAYER_STATUSES.PLAYING, PLAYER_STATUSES.PAUSED, PLAYER_STATUSES.LOADING ].includes(this.status);
+    const current = this.queue.current;
+    if (!playing || this.#local || !active || current?.id === playing.id) {
+      return;
+    }
+    const ids = this.queue.videoIds ?? [];
+    if (!ids.includes(playing.id)) {
+      return; // the playing song left the list too: the phone's choice stands
+    }
+    this.logger.info(`[MpvPlayer] the phone added ${current?.id ?? 'a song'} to the queue — `
+      + `${playing.id} keeps playing`);
+    this.#activity.info(`Kept playing ${this.#label(playing.id)}`, { source: SOURCES.RECEIVER,
+      detail: `the phone's queue update named ${current?.id ?? 'another song'} as current; an added song waits its turn`,
+      videoId: playing.id });
+    this.queue.setAsCurrent(playing);
+    const client = playing.client;
+    const listId = this.queue.id;
+    setImmediate(() => void (async () => {
+      // An `updatePlaylist` keeps the current entry, moves its index to where it now is in
+      // the list, and recomputes next/previous: exactly the repair needed.
+      this.#selfQueueUpdate = true;
+      try {
+        await this.queue.updateByMessage({ name: 'updatePlaylist', payload: { listId, videoIds: ids.join(',') } }, client);
+      }
+      catch (e) {
+        this.logger.warn(`[MpvPlayer] could not refresh the queue after an add: ${e.message}`);
+      }
+      finally {
+        this.#selfQueueUpdate = false;
+      }
+    })());
+  }
+
+  /** One line in the activity list for a phone's queue change. */
+  #noteCastQueue(event) {
+    const id = event?.videoId ?? null;
+    const n = this.queue.videoIds?.length ?? 0;
+    const text = {
+      playlistSet: `Cast a list of ${n} song${n === 1 ? '' : 's'}`,
+      playlistAdded: `Added a list to the queue (${n} songs now)`,
+      playlistCleared: 'Cleared the queue',
+      videoSelected: `Chose ${this.#label(id)}`,
+      videoAdded: `Added ${this.#label(id)} to the queue`,
+      videoRemoved: `Removed ${this.#label(id)} from the queue`,
+    }[event?.type];
+    if (text) {
+      this.#activity.command(SOURCES.PHONE, text, { detail: `queue event ${event.type}`, videoId: id });
+    }
+  }
+
+  /** A song for a person: its title and artist when the catalogue knows them, else its id. */
+  #label(videoId) {
+    if (!videoId) {
+      return 'a song';
+    }
+    const t = this.#catalogue?.track(videoId);
+    return t?.title ? `“${t.title}”${t.artist ? ` (${t.artist})` : ''}` : videoId;
+  }
+
+  /** Why `videoId` would not play, from what the cache and the resolver saw; null if unknown. */
+  #failureReason(videoId) {
+    const parts = [];
+    const download = this.#cache?.failureFor?.(videoId);
+    if (download) {
+      parts.push(`download: ${download}`);
+    }
+    const resolve = this.#resolver?.failureFor?.(videoId);
+    if (resolve) {
+      parts.push(`yt-dlp: ${resolve}`);
+    }
+    return parts.length ? parts.join('; ') : null;
+  }
+
+  /**
+   * A command from a phone, for the activity list. Only those carry an `AID` (the
+   * library's action id); the receiver's own calls — the skip after a failed song — do
+   * not, and are reported as outcomes instead.
+   */
+  #notePhone(AID, text, opts = {}) {
+    if (AID === undefined || AID === null) {
+      return;
+    }
+    if (this.#pendingStop) {
+      clearTimeout(this.#pendingStop);
+      this.#pendingStop = null;
+    }
+    this.#activity.command(SOURCES.PHONE, text, opts);
+  }
+
+  async play(video, position, AID) {
+    if (AID !== undefined && AID !== null) {
+      this.#notePhone(AID, `Play ${this.#label(video?.id)}${position > 0 ? ` from ${Math.round(position)} s` : ''}`,
+        { videoId: video?.id ?? null });
+    }
+    return super.play(video, position, AID);
+  }
+
+  async pause(AID) {
+    this.#notePhone(AID, 'Pause');
+    return super.pause(AID);
+  }
+
+  async stop(AID) {
+    if (AID !== undefined && AID !== null) {
+      // Written only if no play follows at once (see STOP_SETTLE_MS).
+      clearTimeout(this.#pendingStop);
+      this.#pendingStop = setTimeout(() => {
+        this.#pendingStop = null;
+        this.#activity.command(SOURCES.PHONE, 'Stop');
+      }, STOP_SETTLE_MS);
+      this.#pendingStop.unref?.();
+    }
+    return super.stop(AID);
+  }
+
+  async seek(position, AID) {
+    this.#notePhone(AID, `Seek to ${Math.floor(position / 60)}:${String(Math.round(position % 60)).padStart(2, '0')}`);
+    return super.seek(position, AID);
+  }
+
+  async setVolume(volume, AID) {
+    if (AID === undefined || AID === null) {
+      return super.setVolume(volume, AID);
+    }
+    const applied = this.#phoneVolume(volume, await this.getVolume());
+    this.#activity.command(SOURCES.PHONE, `Volume ${applied.muted ? 'muted' : `${applied.level}%`}`,
+      { coalesce: 'phone-volume', detail: "the receiver's own level, before the router" });
+    return super.setVolume(applied, AID);
+  }
+
+  /**
+   * The level to apply for a phone's `setVolume`: at least MIN_PHONE_VOLUME_STEP away from
+   * the current one, in the direction the phone moved.
+   *
+   * The phone's next message starts from where *it* thinks the level is, and that lags
+   * behind until our answer arrives: after 100 -> 95, a quick second press sends 94 and a
+   * slider drag sends 98, 97, 96. A level between the one it asked for last and the one
+   * applied is that lag, not a new request, and changes nothing — otherwise a drag would
+   * bounce the volume back up after every step.
+   */
+  #phoneVolume(volume, current) {
+    const asked = volume.level;
+    const before = this.#phoneAsked;
+    this.#phoneAsked = asked;
+    if (!Number.isFinite(asked) || volume.muted !== current.muted) {
+      return volume;
+    }
+    const level = current.level;
+    if (before !== null && before !== level && asked >= Math.min(before, level) && asked <= Math.max(before, level)) {
+      return { ...volume, level };
+    }
+    const delta = asked - level;
+    if (delta === 0 || Math.abs(delta) >= MIN_PHONE_VOLUME_STEP) {
+      return volume;
+    }
+    return { ...volume, level: Math.min(100, Math.max(0, level + Math.sign(delta) * MIN_PHONE_VOLUME_STEP)) };
   }
 
   /** A cast names its list but not its title; ask once, so "recently played" can show it. */
@@ -648,6 +869,7 @@ export default class MpvPlayer extends Player {
   // --- transport, aware of the local queue --------------------------------------------
 
   async next(AID) {
+    this.#notePhone(AID, 'Next song');
     if (!this.#local) {
       return super.next(AID);
     }
@@ -661,6 +883,7 @@ export default class MpvPlayer extends Player {
   }
 
   async previous(AID) {
+    this.#notePhone(AID, 'Previous song');
     if (!this.#local) {
       return super.previous(AID);
     }
@@ -672,6 +895,7 @@ export default class MpvPlayer extends Player {
   }
 
   async resume(AID) {
+    this.#notePhone(AID, 'Play');
     // After a stop (or a cast session reset) the base class has no current video to
     // restart; the local queue still knows where it was.
     if (this.#local && this.status !== PLAYER_STATUSES.PLAYING && this.status !== PLAYER_STATUSES.PAUSED) {

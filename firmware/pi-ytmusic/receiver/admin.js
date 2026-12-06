@@ -57,11 +57,12 @@ const TTL_MS = { ytdlp: 60_000, sink: 5000 };
 /** A Netscape jar of a browser's Google cookies is a few kB; 1 MB is already absurd. */
 const MAX_UPLOAD_BYTES = 1024 * 1024;
 
-/** Cache a promise-returning probe for `ttl`, so a page refresh is not a spawn storm. */
+/** Cache a promise-returning probe for `ttl`, so a page refresh is not a spawn storm.
+ *  `.invalidate()` makes the next call ask again (after an update changed the answer). */
 function cached(ttl, fn) {
   let at = 0;
   let value;
-  return async () => {
+  const get = async () => {
     const now = Date.now();
     if (now - at > ttl) {
       at = now;
@@ -69,6 +70,10 @@ function cached(ttl, fn) {
     }
     return value;
   };
+  get.invalidate = () => {
+    at = 0;
+  };
+  return get;
 }
 
 /** execFile as a promise that resolves the outcome instead of throwing on exit≠0. */
@@ -454,9 +459,16 @@ async function playback(mpv) {
  * @param {object} o.jar                 `{file, python, ytdlp, jsRuntime}` for the cookie jar.
  * @param {object} o.probes              `{mpv, resolverDaemon, sender}` live state accessors.
  * @param {object} [o.playLimit]         The auto-stop (playlimit.js); its limit is set here.
+ * @param {object} [o.activity]          Commands and outcomes (activity.js), listed live on the page.
+ * @param {object} [o.maintenance]       The page's repair buttons:
+ *   `resetResolver()` (fresh visitor, dropped URLs, restarted yt-dlp),
+ *   `updater` (ytdlpupdate.js), `restartAddon()` (null where nothing can restart us),
+ *   `loadedYtdlp()` (the version the resolver daemon imported).
+ * @param {object} [o.volume]            `{ get(), set({level, muted}) }`: the receiver's own level —
+ *   the one the phone's buttons move — through the player, so a phone sees the change.
  */
 export default function startAdmin({ port, bind, device, router, rtpPort, jar, probes, playLimit = null,
-  logger = console }) {
+  activity = null, maintenance = {}, volume = null, logger = console }) {
   if (!port) {
     return null;
   }
@@ -468,8 +480,9 @@ export default function startAdmin({ port, bind, device, router, rtpPort, jar, p
 
   const handlers = {
     'GET /api/status': async () => {
-      const [ routerStatus, cookieStatus, sinkPresent, version, play ] = await Promise.all([
+      const [ routerStatus, cookieStatus, sinkPresent, version, play, level ] = await Promise.all([
         api.status(), cookies.status(), sink(), ytdlpVersion(), playback(probes.mpv),
+        volume ? volume.get().catch(() => null) : null,
       ]);
       return [ 200, {
         receiver: {
@@ -484,12 +497,87 @@ export default function startAdmin({ port, bind, device, router, rtpPort, jar, p
           ytdlp_version: version,
           sender: probes.sender(),
           playback: play,
+          volume: level,
         },
         rtp: { host: router.host, port: rtpPort, required: REQUIRED_RTP },
         router: routerStatus,
         cookies: cookieStatus,
         playback_limit: playLimit?.describe() ?? null,
+        maintenance: {
+          ytdlp_installed: version,
+          ytdlp_loaded: maintenance.loadedYtdlp?.() ?? null,
+          can_reset_resolver: !!maintenance.resetResolver,
+          can_update_ytdlp: !!maintenance.updater?.available,
+          updating_ytdlp: !!maintenance.updater?.busy,
+          last_update: maintenance.updater?.lastResult ?? null,
+          auto_update_hours: maintenance.updater?.autoUpdateHours ?? 0,
+          can_restart: !!maintenance.restartAddon,
+        },
       } ];
+    },
+
+    'POST /api/volume': async (req) => {
+      if (!volume) {
+        return [ 404, { ok: false, error: 'this receiver has no volume control' } ];
+      }
+      let body;
+      try {
+        body = JSON.parse(await readBody(req));
+      }
+      catch {
+        return [ 400, { ok: false, error: 'expected a JSON body' } ];
+      }
+      const current = await volume.get();
+      const level = body.level === undefined ? current.level : Number(body.level);
+      if (!Number.isInteger(level) || level < 0 || level > 100) {
+        return [ 400, { ok: false, error: 'level must be a whole number from 0 to 100' } ];
+      }
+      const muted = body.muted === undefined ? current.muted : body.muted === true;
+      activity?.command('admin page', muted ? 'Volume muted' : `Volume ${level}%`, { coalesce: 'page-volume' });
+      await volume.set({ level, muted });
+      return [ 200, { ok: true, volume: await volume.get() } ];
+    },
+
+    'GET /api/activity': async (req, url) => {
+      const after = Number(url.searchParams.get('after')) || 0;
+      return [ 200, activity ? activity.since(after) : { entries: [], last: 0 } ];
+    },
+
+    // The repairs that used to need a shell: each one is what an add-on restart did for
+    // the resolver, without stopping the song that plays.
+    'POST /api/resolver/reset': async () => {
+      if (!maintenance.resetResolver) {
+        return [ 404, { ok: false, error: 'this receiver has no resolver to reset' } ];
+      }
+      activity?.command('admin page', 'Reset the resolver');
+      await maintenance.resetResolver();
+      return [ 200, { ok: true } ];
+    },
+
+    'POST /api/ytdlp/update': async () => {
+      if (!maintenance.updater?.available) {
+        return [ 404, { ok: false, error: 'yt-dlp cannot be updated here (no venv is configured)' } ];
+      }
+      activity?.command('admin page', 'Update yt-dlp');
+      const result = await maintenance.updater.update();
+      ytdlpVersion.invalidate();
+      return [ result.ok ? 200 : 502, result ];
+    },
+
+    'POST /api/restart': async () => {
+      if (!maintenance.restartAddon) {
+        return [ 404, { ok: false, error: 'nothing here can restart this receiver' } ];
+      }
+      activity?.command('admin page', 'Restart the add-on');
+      logger.info('[admin] add-on restart requested');
+      // Answered first: the restart takes this server down with the rest.
+      setTimeout(() => {
+        maintenance.restartAddon().catch((e) => {
+          logger.error(`[admin] add-on restart failed: ${e.message}`);
+          activity?.error('Restarting the add-on failed', { detail: e.message });
+        });
+      }, 200);
+      return [ 202, { ok: true } ];
     },
 
     // The receiver's own settings. One so far: the auto-stop's maximum continuous play.

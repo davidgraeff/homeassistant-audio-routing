@@ -110,6 +110,47 @@ test('a VISIONOS URL that verified but did not play in mpv sends the retry to yt
   assert.deepEqual(daemon.resolved, [ 'local' ]);
 });
 
+test('a VISIONOS URL from a visitor in use for a while costs that visitor, and the retry gets a fresh one', async () => {
+  // The 2026-12-05 failure: a visitor hours old kept getting URLs that verified and then
+  // 403'd on every real download, and each retry went to a yt-dlp that could not help.
+  const r = resolver();
+  assert.equal((await r.urlFor('vid00000001')).url, VISIONOS_URL);
+  const realNow = Date.now;
+  Date.now = () => realNow() + 2 * 60 * 1000;
+  try {
+    r.invalidate('vid00000001');
+    assert.equal((await r.urlFor('vid00000001')).url, VISIONOS_URL, 'the retry stayed on the fast path');
+  }
+  finally {
+    Date.now = realNow;
+  }
+  assert.equal(visitorCalls().length, 2, 'through a fresh visitor');
+  assert.deepEqual(daemon.resolved, [], 'yt-dlp was not needed');
+});
+
+test('a reset drops every cached URL and verdict and starts from a fresh visitor', async () => {
+  const r = resolver();
+  await r.urlFor('vid00000001');
+  r.invalidate('vid00000001'); // fresh visitor: refused, would go to yt-dlp
+  r.reset();
+  assert.equal(r.peek('vid00000001'), null);
+  assert.equal((await r.urlFor('vid00000001')).url, VISIONOS_URL, 'the refusal was forgotten');
+  assert.equal(visitorCalls().length, 2);
+});
+
+test('a failed resolve leaves its reason for the activity list, and a later success clears it', async () => {
+  streamStatus['rr1.googlevideo.example'] = 403;
+  daemon.resolve = async () => {
+    throw new Error('yt-dlp found no usable formats');
+  };
+  const r = resolver({ clientLadder: [] });
+  assert.equal(await r.urlFor('vid00000001'), null);
+  assert.match(r.failureFor('vid00000001'), /no usable formats/);
+  delete streamStatus['rr1.googlevideo.example'];
+  assert.equal((await r.urlFor('vid00000001')).via, 'visionos');
+  assert.equal(r.failureFor('vid00000001'), null);
+});
+
 test('without the fast path, yt-dlp is asked first', async () => {
   const got = await resolver({ fast: null }).resolve('vid00000001');
   assert.equal(got.url, DAEMON_URL);

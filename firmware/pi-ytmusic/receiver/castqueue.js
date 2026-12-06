@@ -43,9 +43,18 @@ export default class CastQueueHandler extends PlaylistRequestHandler {
   async getPreviousNextVideos(target, playlist) {
     const ids = playlist?.videoIds ?? [];
     const at = indexOf(ids, target);
+    // `params` and `ctt` belong to the list the phone cast, not to one song, and every
+    // `nowPlaying` the library sends repeats them from the current entry's context. The
+    // library's own handler fills them in for each neighbour (from YouTube's `/next`);
+    // built from the phone's list, a neighbour has to inherit them, or the first song the
+    // receiver advances to on its own is announced without them.
+    const listContext = {
+      ...(playlistIdOf(playlist, target) ? { playlistId: playlistIdOf(playlist, target) } : {}),
+      ...(target?.context?.params ? { params: target.context.params } : {}),
+      ...(target?.context?.ctt ? { ctt: target.context.ctt } : {}),
+    };
     const neighbour = (i) => (i >= 0 && i < ids.length
-      ? { id: ids[i], client: target.client,
-        context: { ...(playlistIdOf(playlist, target) ? { playlistId: playlistIdOf(playlist, target) } : {}), index: i } }
+      ? { id: ids[i], client: target.client, context: { ...listContext, index: i } }
       : null);
     const previous = neighbour(at - 1);
     const next = at >= 0 ? neighbour(at + 1) : null;

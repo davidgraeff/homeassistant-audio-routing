@@ -53,6 +53,9 @@ ingress: true
 ingress_port: 8097
 panel_icon: mdi:youtube
 panel_title: YouTube Music
+# The Supervisor API, for one call: the admin page's "Restart add-on" button posts to
+# /addons/self/restart, which the default role allows. Nothing else uses it.
+hassio_api: true
 options:
   device_name: "Musik (Home Assistant)"
   rtp_host: "127.0.0.1"

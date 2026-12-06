@@ -164,6 +164,11 @@ export YTCR_CONTROL_BIND=127.0.0.1
 # mismatch means a sidebar panel that loads nothing. Deliberately neither 8098 (this
 # add-on's DIAL server) nor 8099 (the router's API), both already on this host.
 export YTCR_ADMIN_PORT=8097
+# The boot refresh above covers a restart; this covers the weeks in between. The receiver
+# upgrades yt-dlp once a day and restarts its resolver when the version changed
+# (receiver/ytdlpupdate.js) — on 2026-12-05 a process running since a month-old boot
+# still had a yt-dlp YouTube had broken, so every song needing yt-dlp was skipped.
+export YTCR_YTDLP_AUTO_UPDATE_HOURS=24
 # Left on every interface, matching the router add-on's own UI: host networking means
 # this page is then also reachable unauthenticated at <host>:8097, not just through
 # ingress. Supervisor may well proxy ingress via 127.0.0.1 for a host-network add-on,
