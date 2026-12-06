@@ -37,6 +37,7 @@ import VisionOsResolver from './visionos.js';
 import YtdlpDaemon from './ytdlp.js';
 import YtdlpUpdater from './ytdlpupdate.js';
 import Activity, { SOURCES } from './activity.js';
+import { routeMusicLaunches } from './dialtheme.js';
 import { AlreadyRunningError } from './singleton.js';
 
 /** Interfaces that must never be advertised over DIAL. */
@@ -360,6 +361,14 @@ async function main() {
 
   // What the admin page lists live: every command, where it came from, and what came of it.
   const activity = new Activity();
+
+  // Before the receiver exists: a YouTube Music phone must pair with the YouTube Music
+  // screen, or it gets no playback state back at all (dialtheme.js).
+  await routeMusicLaunches({
+    logger: console,
+    onReroute: (r) => activity.info('YouTube Music phone paired with the YouTube Music screen',
+      { source: SOURCES.PHONE, detail: `its DIAL launch named theme '${r.from}'; the phone itself binds as 'm'` }),
+  });
 
   const player = new MpvPlayer(mpv, metadata, resolver, { catalogue, history, cache, limit: playLimit, activity });
 
