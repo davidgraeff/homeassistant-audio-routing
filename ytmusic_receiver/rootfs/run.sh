@@ -106,15 +106,18 @@ fi
 
 # --- resolver freshness -----------------------------------------------------
 # YouTube breaks yt-dlp extractors on its own schedule, so refresh at boot rather
-# than only at image build. Backgrounded on purpose: it needs the network and
-# takes tens of seconds on a Pi, and the receiver must be discoverable immediately.
-(
-  if /opt/ytdlp/bin/pip install --quiet --upgrade yt-dlp yt-dlp-ejs yt-dlp-remote-cipher bgutil-ytdlp-pot-provider 2>/dev/null; then
-    echo "[run] yt-dlp refreshed: $(/opt/ytdlp/bin/yt-dlp --version)"
-  else
-    echo "[run] yt-dlp refresh failed (offline?) — using the version baked into the image: $(/opt/ytdlp/bin/yt-dlp --version)"
-  fi
-) &
+# than only at image build. In the foreground, before the receiver starts: run in
+# parallel it raced the resolver daemon's import of yt-dlp — on 2026-12-06 a new
+# release was half installed when the daemon imported it (`No module named
+# 'yt_dlp.aes'`) — and a version installed later only reached the daemon on the
+# next restart anyway. Bounded, so an unreachable PyPI delays the start by 90 s at
+# most; the receiver also upgrades once a day (receiver/ytdlpupdate.js).
+if timeout 90 /opt/ytdlp/bin/pip install --quiet --disable-pip-version-check --upgrade \
+    yt-dlp yt-dlp-ejs yt-dlp-remote-cipher bgutil-ytdlp-pot-provider 2>/dev/null; then
+  echo "[run] yt-dlp refreshed: $(/opt/ytdlp/bin/yt-dlp --version)"
+else
+  echo "[run] yt-dlp refresh failed (offline?) — using the version installed: $(/opt/ytdlp/bin/yt-dlp --version)"
+fi
 
 # --- receiver ---------------------------------------------------------------
 export YTCR_DEVICE_NAME="$DEVICE_NAME"

@@ -20,9 +20,14 @@
 
 import { DefaultPlaylistRequestHandler, PlaylistRequestHandler } from 'yt-cast-receiver';
 
+/** How long a song's radio is reused for the songs that follow it, before it is asked again. */
+const RADIO_TTL_MS = 15 * 60 * 1000;
+
 export default class CastQueueHandler extends PlaylistRequestHandler {
   #fallback;
   #catalogue;
+  /** The last radio fetched: `{ seed, at, ids }` — see `#fromRadio`. */
+  #radio = null;
 
   /**
    * @param fallback  the handler asked past the end of the phone's list (the library's,
@@ -72,10 +77,54 @@ export default class CastQueueHandler extends PlaylistRequestHandler {
     catch (e) {
       this.logger.warn(`[castqueue] autoplay lookup for ${target.id} failed: ${e.message}`);
     }
-    return {
-      previous: previous ?? fromFallback?.previous ?? null,
-      next: fromFallback?.next ?? (at < 0 ? await this.#fromCatalogue(target, playlist) : null),
-    };
+    // A song the radio continued with goes on with the radio, not with a catalogue lookup
+    // of a list it is not in.
+    const fromRadio = at < 0 && !!this.#radio?.ids.includes(target?.id);
+    let after = fromFallback?.next ?? (at < 0 && !fromRadio ? await this.#fromCatalogue(target, playlist) : null);
+    if (!after) {
+      const index = at >= 0 ? at + 1 : (Number.isInteger(target?.context?.index) ? target.context.index + 1 : ids.length);
+      after = await this.#fromRadio(target, ids, { ...listContext, index });
+    }
+    return { previous: previous ?? fromFallback?.previous ?? null, next: after };
+  }
+
+  /**
+   * What follows `target` in its radio (`RDAMVM<id>`), as the signed-in catalogue sees it:
+   * the song YouTube Music's own autoplay would play.
+   *
+   * Needed at the end of every list the web player casts. It casts one song at a time, so
+   * the list the receiver gets is only what has been cast so far, and it leaves what comes
+   * next to the receiver — its own autoplay queue never reaches the receiver. Without this
+   * the receiver stopped after each song, and a "next" on the web page had nothing to go to
+   * (2026-12-07). A song from the list is skipped, so the radio does not repeat it.
+   *
+   * One radio serves the songs it continues with, for RADIO_TTL_MS, so that walking down
+   * it costs one request rather than one per song.
+   */
+  async #fromRadio(target, ids, context) {
+    if (!target?.id || !this.#catalogue?.available) {
+      return null;
+    }
+    let radio = this.#radio;
+    const fresh = radio && Date.now() - radio.at < RADIO_TTL_MS && radio.ids.includes(target.id);
+    if (!fresh) {
+      try {
+        const page = await this.#catalogue.queue(`RDAMVM${target.id}`, target.id);
+        radio = { seed: target.id, at: Date.now(), ids: (page.items ?? []).map((t) => t.video_id).filter(Boolean) };
+        this.#radio = radio;
+      }
+      catch (e) {
+        this.logger.warn(`[castqueue] could not fetch the radio of ${target.id}: ${e.message}`);
+        return null;
+      }
+    }
+    const from = radio.ids.indexOf(target.id);
+    const nextId = radio.ids.slice(from + 1).find((id) => id !== target.id && !ids.includes(id));
+    if (!nextId) {
+      return null;
+    }
+    this.logger.debug(`[castqueue] ${target.id}: next ${nextId} from its radio (end of the cast list)`);
+    return { id: nextId, client: target.client, context };
   }
 
   /**

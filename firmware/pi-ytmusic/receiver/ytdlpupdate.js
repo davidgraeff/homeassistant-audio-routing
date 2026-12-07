@@ -4,11 +4,11 @@
  *
  * Why the receiver does this itself. YouTube changes its player every few weeks and an
  * old yt-dlp then resolves nothing (observed 2026-12-05: yt-dlp 2026.08.19 failed every
- * client on player 05692067, 2026.11.23 resolved). `run.sh` upgrades at boot, but this
- * process runs for weeks, and the boot upgrade finishes *after* the long-lived daemon has
- * imported the old version (2 s after, on the add-on) — so even a restart kept the old
- * one until the next. Installing is not enough either way: the daemon only picks a new
- * version up when it is restarted, which is the second half of every path here.
+ * client on player 05692067, 2026.11.23 resolved). The add-on's `run.sh` upgrades before
+ * the receiver starts, but this process runs for weeks, and the Pi has no such step.
+ * Installing is not enough either: the daemon only picks a new version up when it is
+ * restarted, which is the second half of every path here. The check after start catches
+ * a version that changed on disk while the daemon was coming up.
  */
 
 import { execFile } from 'child_process';

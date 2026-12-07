@@ -20,7 +20,7 @@
 
 import os from 'os';
 import { existsSync } from 'fs';
-import YouTubeCastReceiver, { Constants } from 'yt-cast-receiver';
+import YouTubeCastReceiver, { Constants, Sender } from 'yt-cast-receiver';
 import path from 'path';
 import startAdmin from './admin.js';
 import Catalogue from './catalogue.js';
@@ -38,6 +38,8 @@ import YtdlpDaemon from './ytdlp.js';
 import YtdlpUpdater from './ytdlpupdate.js';
 import Activity, { SOURCES } from './activity.js';
 import { routeMusicLaunches } from './dialtheme.js';
+import { overrideScreenIdentity } from './screenidentity.js';
+import { acknowledgeHonestly } from './loungeack.js';
 import { AlreadyRunningError } from './singleton.js';
 
 /** Interfaces that must never be advertised over DIAL. */
@@ -364,13 +366,34 @@ async function main() {
 
   // Before the receiver exists: a YouTube Music phone must pair with the YouTube Music
   // screen, or it gets no playback state back at all (dialtheme.js).
+  // What the Lounge screen reports about itself, from `screen.json` when there is one
+  // (screenidentity.js) — the values the library hardcodes.
+  // Autoplay for every remote. yt-cast-receiver enables it only when every connected remote
+  // advertises `atp`, and neither YouTube Music's web player (`que,mlm`) nor its phone app
+  // does — so a list ran out and stopped, and the web player, which casts one song at a
+  // time and keeps its autoplay list to itself, had nothing after the song it cast. Both
+  // show an autoplay switch of their own; turning it off reaches us as `setAutoplayMode`.
+  Sender.prototype.supportsAutoplay = function supportsAutoplay() {
+    return true;
+  };
+  // Reports the receiver sends on its own must not acknowledge Lounge messages it has not
+  // received, or remotes stop following after its first song change (loungeack.js).
+  await acknowledgeHonestly({ logger: console });
+  await overrideScreenIdentity(path.join(process.env.YTCR_STATE_DIR || process.cwd(), 'screen.json'),
+    { logger: console });
   await routeMusicLaunches({
     logger: console,
     onReroute: (r) => activity.info('YouTube Music phone paired with the YouTube Music screen',
       { source: SOURCES.PHONE, detail: `its DIAL launch named theme '${r.from}'; the phone itself binds as 'm'` }),
   });
 
-  const player = new MpvPlayer(mpv, metadata, resolver, { catalogue, history, cache, limit: playLimit, activity });
+  // The connected remotes' apps (`android.m-phone-…`, `web`…), for the volume step: a
+  // small change counts as a button press only while every remote is a phone app.
+  const senderApps = new Map();
+  const onlyPhones = () => senderApps.size > 0 && [ ...senderApps.values() ].every((app) => /^(android|ios)/.test(app ?? ''));
+
+  const player = new MpvPlayer(mpv, metadata, resolver,
+    { catalogue, history, cache, limit: playLimit, activity, buttonSenders: onlyPhones });
 
   // Keeps yt-dlp current (ytdlpupdate.js): the admin page's button, a check shortly after
   // start that the daemon runs the installed version, and — when YTCR_YTDLP_AUTO_UPDATE_HOURS
@@ -416,6 +439,7 @@ async function main() {
     // MAX_WARM_AGE_S), and the first play after a connect is the resolve least able to
     // absorb a retry — the user is waiting on it with nothing prefetched.
     ytdlpDaemon?.refresh('sender connected');
+    senderApps.set(sender.id, sender.app ?? null);
     const isYtMusic = sender.client?.key === Constants.CLIENTS.YTMUSIC.key;
     connectedSender = {
       name: sender.name,
@@ -430,6 +454,7 @@ async function main() {
       `${isYtMusic ? ' — YouTube Music' : ''}`);
   });
   receiver.on('senderDisconnect', (sender) => {
+    senderApps.delete(sender.id);
     connectedSender = null;
     activity.info(`Phone disconnected: ${sender.name}`, { source: SOURCES.PHONE });
     receiver.logger.info(`[ytcr] sender disconnected: ${sender.name}`);
@@ -466,16 +491,21 @@ async function main() {
     // discoverable. If a cast arrives while the prewarm is still running, the first
     // track waits behind it on the mode's lock rather than starting a second cold
     // extraction beside it — measured: 2.0 s wall for a 1.1 s resolve that queued.
+    //
+    // Attached whether or not this first start works. A daemon that exits on the way up
+    // respawns by itself — on 2026-12-06 its first import met a yt-dlp being upgraded
+    // underneath it and died, and three seconds later it was ready — while the resolver
+    // and the catalogue only ever use it while it runs. Dropping it here left the
+    // receiver resolving per track, without playlists, next to a daemon that was fine.
+    resolver.setDaemon(ytdlpDaemon);
+    catalogue.setDaemon(ytdlpDaemon);
     try {
       await ytdlpDaemon.start();
-      resolver.setDaemon(ytdlpDaemon);
-      catalogue.setDaemon(ytdlpDaemon);
     }
     catch (e) {
       receiver.logger.warn(
-        `[ytcr] resolver daemon did not start (${e.message}) — resolving with one `
-        + 'yt-dlp per track, and without the catalogue (no playlists without a phone)');
-      ytdlpDaemon = null;
+        `[ytcr] resolver daemon did not start (${e.message}) — resolving with one yt-dlp per track `
+        + 'until it is up again; playlists without a phone need it too');
     }
   }
   await receiver.start();

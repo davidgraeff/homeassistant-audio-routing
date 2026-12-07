@@ -130,26 +130,36 @@ test('a song that cannot be played is listed as skipped, with the reason', async
   assert.equal(errors[0].detail, 'the stream did not open');
 });
 
+/** A player whose only connected remotes are phone apps (`phones`), as index.js reports them. */
+function playerWith(phones) {
+  const p = new MpvPlayer(mpv, null, null, { catalogue: new FakeCatalogue({ pages: {} }), activity, buttonSenders: () => phones });
+  p.setLogger(quietLogger);
+  return p;
+}
+
 test('a press on the phone moves the volume by at least 5, and the phone is told the level applied', async () => {
+  player = playerWith(true);
   const levels = [];
   player.on('state', ({ current }) => levels.push(current.volume.level));
   await player.setVolume({ level: 97, muted: false }, 'AID1'); // one press from 100
   assert.equal(mpv.props.volume, 95);
   await player.setVolume({ level: 94, muted: false }, 'AID2'); // a second press before our answer arrived
   assert.equal(mpv.props.volume, 90);
-  assert.equal(levels.at(-1), 90, 'the state the library reports to the phone');
+  await new Promise((r) => setTimeout(r, 500)); // the report waits for the presses to settle
+  assert.deepEqual(levels, [ 90 ], 'one report to the phone, with the level applied');
   await player.setVolume({ level: 70, muted: false }, 'AID3'); // a big step is taken as asked
   assert.equal(mpv.props.volume, 70);
 });
 
-test('a slider drag on the phone does not bounce back while the phone catches up', async () => {
-  await player.setVolume({ level: 99, muted: false }, 'AID1'); // 100 -> 95
-  for (const asked of [ 98, 97, 96, 95 ]) {
-    await player.setVolume({ level: asked, muted: false }, 'AID1');
-    assert.equal(mpv.props.volume, 95, `${asked} is inside the step already taken`);
-  }
-  await player.setVolume({ level: 94, muted: false }, 'AID1');
+test('a slider level is taken exactly, also one between an earlier request and the current level', async () => {
+  // The web player's slider, 2026-12-07: set to 90 at 50, and the receiver stayed at 50.
+  player = playerWith(false);
+  await player.setVolume({ level: 95, muted: false }, 'AID1');
+  await player.setVolume({ level: 50, muted: false }, 'AID2');
+  await player.setVolume({ level: 90, muted: false }, 'AID3');
   assert.equal(mpv.props.volume, 90);
+  await player.setVolume({ level: 88, muted: false }, 'AID4'); // a small slider step is not a button press
+  assert.equal(mpv.props.volume, 88);
 });
 
 test('volume set here or by Home Assistant is applied exactly, and mute passes through', async () => {
@@ -158,4 +168,88 @@ test('volume set here or by Home Assistant is applied exactly, and mute passes t
   await player.setVolume({ level: 63, muted: true }, 'AID1');
   assert.equal(mpv.props.mute, true);
   assert.equal(mpv.props.volume, 63);
+});
+
+test('a run of slider levels is answered once, with the level it stopped at', async () => {
+  player = playerWith(false);
+  const reports = [];
+  player.on('state', ({ AID, current, previous }) => reports.push({ AID, level: current.volume.level, from: previous.volume.level }));
+  for (const [ i, level ] of [ 30, 33, 35, 39, 44 ].entries()) {
+    await player.setVolume({ level, muted: false }, `AID${i}`);
+  }
+  assert.deepEqual(reports, [], 'nothing is answered while the slider moves');
+  await new Promise((r) => setTimeout(r, 500));
+  assert.deepEqual(reports, [ { AID: 'AID4', level: 44, from: 100 } ]);
+  assert.equal(mpv.props.volume, 44);
+});
+
+test('state changes that are not a remote\x27s volume are reported at once', async () => {
+  player = playerWith(false);
+  const reports = [];
+  player.on('state', () => reports.push(1));
+  await player.setVolume({ level: 40, muted: false }); // the admin page / Home Assistant
+  assert.equal(reports.length, 1);
+});
+
+test('a song that ends moves on without reporting a pause', async () => {
+  await phoneSetPlaylist({ listId: 'PLphone', videoIds: `${A},${B}`, currentIndex: '0', videoId: A });
+  await settle();
+  const reports = [];
+  player.on('state', ({ current }) => reports.push({ status: current.status, id: current.queue.current?.id, cpn: current.cpn }));
+  const first = (await player.getState()).cpn;
+  mpv.playing = false;
+  mpv.emit('end-file', { reason: 'eof' });
+  await settle();
+  await new Promise((r) => setTimeout(r, 50));
+  await settle();
+  assert.equal(player.queue.current.id, B);
+  assert.ok(reports.length > 0, 'the next song was reported');
+  assert.ok(!reports.some((r) => r.status === 2), `no paused report between the songs: ${JSON.stringify(reports)}`);
+  assert.ok(reports.every((r) => r.id === B), 'every report is about the next song');
+  // One cpn for the player's lifetime, as the library keeps it: a new one per song made
+  // YouTube Music's web player stop following (2026-12-07).
+  assert.ok(reports.every((r) => r.cpn === first));
+});
+
+test('the end of the queue is still reported as a stop', async () => {
+  await phoneSetPlaylist({ listId: 'PLphone', videoIds: A, currentIndex: '0', videoId: A });
+  await settle();
+  const statuses = [];
+  player.on('state', ({ current }) => statuses.push(current.status));
+  mpv.playing = false;
+  mpv.emit('end-file', { reason: 'eof' });
+  await settle();
+  await new Promise((r) => setTimeout(r, 50));
+  await settle();
+  assert.ok(statuses.includes(4), `stopped is reported: ${statuses}`);
+  assert.ok(!statuses.includes(2));
+});
+
+test('at the end of a cast list the autoplay song plays and joins the list, so another follows it', async () => {
+  const R = 'rrrrrrrrrrr';
+  // Neighbours from the list, and past its end the song's "radio" (as castqueue.js gives it).
+  player.queue.setRequestHandler({
+    async getPreviousNextVideosAbortable(target, playlist) {
+      const ids = playlist.videoIds;
+      const at = ids.indexOf(target.id);
+      const after = at >= 0 && at < ids.length - 1 ? ids[at + 1] : `${target.id.slice(0, 10)}x`;
+      return { previous: null, next: { id: at === ids.length - 1 ? R : after, client: target.client,
+        context: { playlistId: playlist.id, index: (at >= 0 ? at : ids.length) + 1 } } };
+    },
+    reset() {},
+    setLogger() {},
+  });
+  await player.queue.setAutoplayMode('ENABLED');
+  await phoneSetPlaylist({ listId: 'RQcloud', videoIds: A, currentIndex: '0', videoId: A });
+  await settle();
+  assert.equal(player.queue.autoplay?.id, R, 'the radio song is the autoplay song');
+  mpv.playing = false;
+  mpv.emit('end-file', { reason: 'eof' });
+  await settle();
+  await new Promise((r) => setTimeout(r, 50));
+  await settle();
+  assert.equal(player.queue.current.id, R, 'it plays');
+  assert.deepEqual(player.queue.videoIds, [ A, R ], 'and joins the list');
+  assert.equal(player.queue.current.context.index, 1);
+  assert.ok(player.queue.autoplay || player.queue.getState().next, 'something follows it');
 });

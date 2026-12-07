@@ -74,11 +74,18 @@ const LIMIT_SAMPLE_MS = 30 * 1000;
  */
 const STOP_SETTLE_MS = 400;
 /**
- * The smallest volume change a phone's button press makes. YouTube Music steps by 3, which
- * on mpv's cubic volume curve is under 1 dB near the top — a press nobody hears. The
- * level applied is reported back, so the phone's slider moves by this much too.
+ * The smallest volume change a phone's button press makes. The YouTube Music phone app
+ * steps by PHONE_BUTTON_STEP, which on mpv's cubic volume curve is under 1 dB near the top
+ * — a press nobody hears. The level applied is reported back to the phone.
  */
 const MIN_PHONE_VOLUME_STEP = 5;
+/** What one button press on the YouTube Music phone app changes the level by. */
+const PHONE_BUTTON_STEP = 3;
+/**
+ * How long the volume has to stay unchanged before a remote is told the level. A slider
+ * (the web player's) sends a level every ~140 ms while it moves.
+ */
+const VOLUME_REPORT_SETTLE_MS = 400;
 
 export default class MpvPlayer extends Player {
   #mpv;
@@ -119,12 +126,24 @@ export default class MpvPlayer extends Player {
   #castPlaying = null;
   /** A phone's stop not yet written to the activity list (see STOP_SETTLE_MS). */
   #pendingStop = null;
-  /** The volume level a phone last asked for, for `#phoneVolume`. */
-  #phoneAsked = null;
+  /**
+   * Whether a sender's small volume change is a phone's button press (see `#phoneVolume`):
+   * true while only phone apps are connected. Set by the caller, which knows the senders.
+   */
+  #buttonSenders = () => false;
+  /** AIDs of remote volume changes in progress, whose state reports are held (see `emit`). */
+  #volumeHeld = new Set();
+  /** The held report of a run of volume changes: `{ previous, current, AID, timer }`. */
+  #volumeReport = null;
+  /** Set while the receiver moves on to the next song by itself (see `#advance`). */
+  #advancing = false;
 
   constructor(mpv, metadata = null, resolver = null,
-    { catalogue = null, history = null, cache = null, limit = null, activity = null } = {}) {
+    { catalogue = null, history = null, cache = null, limit = null, activity = null, buttonSenders = null } = {}) {
     super();
+    if (buttonSenders) {
+      this.#buttonSenders = buttonSenders;
+    }
     this.#activity = activity ?? NO_ACTIVITY;
     this.#mpv = mpv;
     this.#metadata = metadata;
@@ -178,8 +197,7 @@ export default class MpvPlayer extends Player {
             await this.#autoStop('at the end of the song');
             return;
           }
-          await this.pause();
-          await this.next();
+          await this.#advance();
         }
         catch (e) {
           this.logger.error(`[MpvPlayer] failed to advance queue: ${e.message}`);
@@ -398,8 +416,7 @@ export default class MpvPlayer extends Player {
       // Deferred, because this runs inside the base class's own play().
       setImmediate(() => void (async () => {
         try {
-          await this.pause();
-          await this.next();
+          await this.#advance();
         }
         catch (e) {
           this.logger.error(`[MpvPlayer] failed to advance queue: ${e.message}`);
@@ -726,6 +743,32 @@ export default class MpvPlayer extends Player {
     })());
   }
 
+  /**
+   * Make a song the base class autoplayed part of the cast list, at the end, so the next
+   * song is found for it the same way (and a remote's next/previous have a list to walk).
+   * An `updatePlaylist` with the list plus that song does it: the library places the
+   * current song in it and asks for its neighbours. A remote that sends its own list later
+   * replaces this one, as it should.
+   */
+  async #adoptAutoplay(video) {
+    const ids = this.queue.videoIds ?? [];
+    if (ids.includes(video.id) || !this.queue.id) {
+      return;
+    }
+    this.#activity.info(`Autoplay: ${this.#label(video.id)}`, { detail: 'the end of the cast list; continuing with the song\'s radio', videoId: video.id });
+    this.#selfQueueUpdate = true;
+    try {
+      await this.queue.updateByMessage({ name: 'updatePlaylist',
+        payload: { listId: this.queue.id, videoIds: [ ...ids, video.id ].join(',') } }, video.client);
+    }
+    catch (e) {
+      this.logger.warn(`[MpvPlayer] could not add ${video.id} to the cast list: ${e.message}`);
+    }
+    finally {
+      this.#selfQueueUpdate = false;
+    }
+  }
+
   /** One line in the activity list for a phone's queue change. */
   #noteCastQueue(event) {
     const id = event?.videoId ?? null;
@@ -782,6 +825,26 @@ export default class MpvPlayer extends Player {
     this.#activity.command(SOURCES.PHONE, text, opts);
   }
 
+  /**
+   * Move on to the next song by itself: a song ended, or would not play.
+   *
+   * Paused first, so the base class does not stop (and report a stop) on its way into the
+   * next play — but that pause is not reported either. mpv is idle by then, so the report
+   * said "paused at 0 of 0 s", and YouTube Music's web player took it as the end of the
+   * session: its play button reset and it showed nothing of the song that followed
+   * (2026-12-07). The remote is told about the next song, and about a stop if there is none.
+   */
+  async #advance() {
+    this.#advancing = true;
+    try {
+      await this.pause();
+    }
+    finally {
+      this.#advancing = false;
+    }
+    await this.next();
+  }
+
   async play(video, position, AID) {
     if (AID !== undefined && AID !== null) {
       this.#notePhone(AID, `Play ${this.#label(video?.id)}${position > 0 ? ` from ${Math.round(position)} s` : ''}`,
@@ -818,37 +881,71 @@ export default class MpvPlayer extends Player {
       return super.setVolume(volume, AID);
     }
     const applied = this.#phoneVolume(volume, await this.getVolume());
-    this.#activity.command(SOURCES.PHONE, `Volume ${applied.muted ? 'muted' : `${applied.level}%`}`,
-      { coalesce: 'phone-volume', detail: "the receiver's own level, before the router" });
-    return super.setVolume(applied, AID);
+    this.#activity.command(SOURCES.PHONE, `Volume ${applied.muted ? 'muted' : `${applied.level}%`}`, {
+      coalesce: 'phone-volume',
+      detail: applied.level === volume.level ? "the receiver's own level, before the router"
+        : `asked for ${volume.level}%; a button press moves at least ${MIN_PHONE_VOLUME_STEP}`,
+    });
+    this.#volumeHeld.add(AID);
+    try {
+      return await super.setVolume(applied, AID);
+    }
+    finally {
+      this.#volumeHeld.delete(AID);
+    }
   }
 
   /**
-   * The level to apply for a phone's `setVolume`: at least MIN_PHONE_VOLUME_STEP away from
-   * the current one, in the direction the phone moved.
+   * Hold the state report of a remote's volume change until the volume settles, then
+   * send one with the final level.
    *
-   * The phone's next message starts from where *it* thinks the level is, and that lags
-   * behind until our answer arrives: after 100 -> 95, a quick second press sends 94 and a
-   * slider drag sends 98, 97, 96. A level between the one it asked for last and the one
-   * applied is that lag, not a new request, and changes nothing — otherwise a drag would
-   * bounce the volume back up after every step.
+   * yt-cast-receiver answers every `setVolume` with `onStateChange` + `onVolumeChanged` at
+   * once — it only debounces a reply that is volume alone, and while a song plays the
+   * position has always moved. A slider sends a level every ~140 ms while it moves, so the
+   * answers to its earlier levels arrive after it has sent later ones, and the slider jumps
+   * back to them: a web player dragged to 90 % ended at 55 (2026-12-07). One report after
+   * VOLUME_REPORT_SETTLE_MS of quiet names the level the slider stopped at.
+   */
+  emit(event, ...args) {
+    const payload = args[0];
+    if (event === 'state' && this.#advancing && payload?.current?.status === PLAYER_STATUSES.PAUSED) {
+      return true; // the pause between two songs (see `#advance`)
+    }
+    if (event !== 'state' || !this.#volumeHeld.has(payload?.AID)) {
+      return super.emit(event, ...args);
+    }
+    const held = this.#volumeReport ?? { previous: payload.previous };
+    clearTimeout(held.timer);
+    held.current = payload.current;
+    held.AID = payload.AID;
+    held.timer = setTimeout(() => {
+      this.#volumeReport = null;
+      super.emit('state', { AID: held.AID, current: held.current, previous: held.previous });
+    }, VOLUME_REPORT_SETTLE_MS);
+    held.timer.unref?.();
+    this.#volumeReport = held;
+    return true;
+  }
+
+  /**
+   * The level to apply for a sender's `setVolume`: what it asked for, except that a
+   * phone's button press moves at least MIN_PHONE_VOLUME_STEP.
+   *
+   * A press is a change of at most PHONE_BUTTON_STEP while only phone apps are connected.
+   * Lounge messages do not say which remote sent them, and a slider — the web player's —
+   * sends small steps too, so with any other sender connected every level is taken as
+   * asked: a slider set to 90 must read 90.
    */
   #phoneVolume(volume, current) {
     const asked = volume.level;
-    const before = this.#phoneAsked;
-    this.#phoneAsked = asked;
-    if (!Number.isFinite(asked) || volume.muted !== current.muted) {
+    if (!Number.isFinite(asked) || volume.muted !== current.muted || !this.#buttonSenders()) {
       return volume;
     }
-    const level = current.level;
-    if (before !== null && before !== level && asked >= Math.min(before, level) && asked <= Math.max(before, level)) {
-      return { ...volume, level };
-    }
-    const delta = asked - level;
-    if (delta === 0 || Math.abs(delta) >= MIN_PHONE_VOLUME_STEP) {
+    const delta = asked - current.level;
+    if (delta === 0 || Math.abs(delta) > PHONE_BUTTON_STEP) {
       return volume;
     }
-    return { ...volume, level: Math.min(100, Math.max(0, level + Math.sign(delta) * MIN_PHONE_VOLUME_STEP)) };
+    return { ...volume, level: Math.min(100, Math.max(0, current.level + Math.sign(delta) * MIN_PHONE_VOLUME_STEP)) };
   }
 
   /** A cast names its list but not its title; ask once, so "recently played" can show it. */
@@ -871,7 +968,15 @@ export default class MpvPlayer extends Player {
   async next(AID) {
     this.#notePhone(AID, 'Next song');
     if (!this.#local) {
-      return super.next(AID);
+      // Past the end of the cast list the base class plays the autoplay song (castqueue.js
+      // finds it in the song's radio). It does not take that song into the list, so nothing
+      // would follow it; `#adoptAutoplay` does.
+      const autoplay = this.queue.hasNext ? null : this.queue.autoplay;
+      const result = await super.next(AID);
+      if (autoplay && this.queue.current?.id === autoplay.id) {
+        await this.#adoptAutoplay(autoplay);
+      }
+      return result;
     }
     await this.#refillLocal();
     if (!this.#local?.advance()) {
