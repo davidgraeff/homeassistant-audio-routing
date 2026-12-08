@@ -725,11 +725,15 @@ async fn detach_member(
     fwd_tasks.retain(|(n, _)| n != name);
     if let Some(pos) = conns.iter().position(|(n, _)| n == name) {
         let (_, mut c) = conns.remove(pos);
-        let released = tokio::time::timeout(AP2_RELEASE_TIMEOUT, async {
-            let _ = c.stop().await; // FLUSH: audio stops, session stays
-            let _ = c.disconnect().await; // TEARDOWN: the receiver frees its one session
-        })
-        .await;
+        // `disconnect` alone, not `stop` first. `disconnect` releases everything local —
+        // sender and producer threads, the control socket, timing and PTP tasks — before
+        // its TEARDOWN goes out, so a receiver that does not answer can only cut short
+        // the TEARDOWN. `stop` ends in a FLUSH round trip, and a receiver that let it run
+        // out the budget (a Yamaha WX-021 does, on every refresh) left `disconnect`
+        // unreached: `Connection` has no `Drop` that stops its sender, so each rebuild
+        // kept one `rt-sender` thread and its UDP sockets alive. 121 refreshes exhausted
+        // the daemon's 1024 descriptors and took the API down (2026-12-08).
+        let released = tokio::time::timeout(AP2_RELEASE_TIMEOUT, c.disconnect()).await;
         if released.is_err() {
             tracing::warn!(
                 "AP2: '{name}' did not complete TEARDOWN within {:?} while being reconnected; \
@@ -737,7 +741,7 @@ async fn detach_member(
                 AP2_RELEASE_TIMEOUT
             );
         }
-        // `c` drops here either way — closing the socket and joining its sender threads.
+        // `c` drops here either way, closing the RTSP socket.
     }
     ctx.control.lock().await.unregister(name);
     crate::outputs::overlay_mixer::OverlayMixer::global().clear_output_rate(name);
@@ -898,11 +902,11 @@ async fn teardown(conns: Vec<(String, Connection)>, fwd_tasks: Vec<(String, toki
         // `Connection` does close its socket, so bounding these awaits is what guarantees
         // the drop is reached: on timeout we lose the graceful TEARDOWN, but `c` still
         // falls out of scope here and the fd goes with it.
-        let released = tokio::time::timeout(AP2_RELEASE_TIMEOUT, async {
-            let _ = c.stop().await;
-            let _ = c.disconnect().await; // also aborts the event-channel reader
-        })
-        .await;
+        //
+        // `disconnect` alone, for the reason given in `detach_member`: it frees the
+        // sender threads and sockets before the TEARDOWN round trip, where a FLUSH first
+        // could spend the whole budget and leave them running.
+        let released = tokio::time::timeout(AP2_RELEASE_TIMEOUT, c.disconnect()).await;
         if released.is_err() {
             tracing::warn!(
                 "AP2: '{name}' did not complete TEARDOWN within {:?}; closing its socket anyway \

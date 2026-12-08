@@ -578,6 +578,24 @@ impl AudioStreamer {
         }
     }
 
+    /// Whether this streamer was told to stop. Shared by its clones, so a thread that
+    /// holds one (the connection's control-channel loop) can see that it should end.
+    pub fn is_stopped(&self) -> bool {
+        self.stop_flag.load(Ordering::Relaxed)
+    }
+
+    /// Tell the producer and the sender thread to end, without waiting for them — for
+    /// a streamer dropped without `stop()`. Every thread holding a clone sees
+    /// [`Self::is_stopped`] turn true and lets go of it, and once the last sender handle
+    /// is gone the sender thread's channel disconnects and it exits.
+    pub fn signal_stop(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.state_cache.store(StreamerState::Stopped as u8, Ordering::Relaxed);
+        if let Some(ref tx) = self.sender_tx {
+            let _ = tx.try_send(SenderMessage::Stop);
+        }
+    }
+
     /// Get the total number of audio packets sent.
     pub fn packets_sent(&self) -> u64 {
         self.packets_sent.load(Ordering::Relaxed)
@@ -1408,6 +1426,18 @@ mod tests {
         fn starts_idle() {
             let streamer = AudioStreamer::new(test_config());
             assert_eq!(streamer.state(), StreamerState::Idle);
+        }
+
+        #[test]
+        fn a_stop_signal_reaches_every_clone() {
+            // What lets a connection's control-channel loop, which holds a clone, end
+            // when the streamer is stopped or its connection dropped.
+            let streamer = AudioStreamer::new(test_config());
+            let held_elsewhere = streamer.clone();
+            assert!(!held_elsewhere.is_stopped());
+            streamer.signal_stop();
+            assert!(held_elsewhere.is_stopped());
+            assert_eq!(held_elsewhere.state(), StreamerState::Stopped);
         }
 
         #[tokio::test]

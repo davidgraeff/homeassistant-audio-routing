@@ -278,6 +278,17 @@ pub struct Connection {
     stream_stats: Arc<crate::stats::StreamStats>,
 }
 
+/// A connection dropped without `disconnect()` — its release timed out on a receiver
+/// that does not answer — must not leave its streaming threads behind: they hold
+/// sockets and keep running. Tell them to end; nothing here waits for them.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(ref streamer) = self.streamer {
+            streamer.signal_stop();
+        }
+    }
+}
+
 impl Connection {
     /// Create new connection to device.
     pub async fn connect(device: Device, config: StreamConfig) -> Result<Self> {
@@ -1213,6 +1224,15 @@ impl Connection {
             Some(tokio::task::spawn_blocking(move || {
                 tracing::debug!("Control channel thread started (5ms poll)");
                 loop {
+                    // The streamer was stopped (`stop`, `disconnect`, or the connection
+                    // dropped): end, and with it this thread's clone of the streamer and of
+                    // the control socket. Without this the loop ran forever after every
+                    // session — a 5 ms poll per dead session, and a sender handle that kept
+                    // the session's `rt-sender` thread alive.
+                    if streamer_clone.is_stopped() {
+                        tracing::debug!("Control channel thread: streamer stopped, exiting");
+                        break;
+                    }
                     // Use raw receive to handle all packet formats (including
                     // retransmit requests which have 8-byte headers without SSRC).
                     // 5ms timeout keeps retransmit latency low.
@@ -1387,6 +1407,15 @@ impl Connection {
             Some(tokio::task::spawn_blocking(move || {
                 tracing::debug!("Control channel thread started for live streaming (5ms poll)");
                 loop {
+                    // The streamer was stopped (`stop`, `disconnect`, or the connection
+                    // dropped): end, and with it this thread's clone of the streamer and of
+                    // the control socket. Without this the loop ran forever after every
+                    // session — a 5 ms poll per dead session, and a sender handle that kept
+                    // the session's `rt-sender` thread alive.
+                    if streamer_clone.is_stopped() {
+                        tracing::debug!("Control channel thread: streamer stopped, exiting");
+                        break;
+                    }
                     match control_rx_clone.recv_raw_timeout(std::time::Duration::from_millis(5)) {
                         Ok(Some((data, _addr))) => {
                             if data.len() < 4 {

@@ -69,9 +69,35 @@ fn main() -> anyhow::Result<()> {
         ))
         .init();
 
+    raise_open_file_limit();
+
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { sources, routing, static_dir, listen } => serve(&sources, &routing, &static_dir, &listen),
+    }
+}
+
+/// Raise the soft limit on open files to the hard limit.
+///
+/// The container starts the daemon with a soft limit of 1024 (hard 524288). Every
+/// AirPlay session, sendspin client, PipeWire stream and HTTP connection holds
+/// descriptors, and running out does not fail one thing: `accept` fails, so the API
+/// stops answering while the rest limps on (2026-12-08, after a leak in the AirPlay
+/// release path). The hard limit is there to be used.
+fn raise_open_file_limit() {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit/setrlimit only read and write the struct passed to them.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 || lim.rlim_cur >= lim.rlim_max {
+            return;
+        }
+        let before = lim.rlim_cur;
+        lim.rlim_cur = lim.rlim_max;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) == 0 {
+            tracing::info!("open file limit raised from {before} to {}", lim.rlim_cur);
+        } else {
+            tracing::warn!("could not raise the open file limit from {before}: {}", std::io::Error::last_os_error());
+        }
     }
 }
 
