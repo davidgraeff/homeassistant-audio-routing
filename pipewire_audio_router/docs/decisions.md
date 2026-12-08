@@ -168,9 +168,12 @@ So the remedy is preventive, in `outputs/ap2/server.rs`, with two rules:
 - **Idle refresh** (`ap2_idle_refresh_min`, default 10): a session that has carried only
   silence that long is rebuilt while nobody can hear it. Music after a long pause then
   lands on a session at most 10 minutes old, with nothing in its way.
-- **Resume refresh** (`ap2_max_session_age_min`, default 30): audio resuming after at least
-  15 s of silence on a session older than that is given a fresh session first. The 15 s
-  keep the gap between two tracks from ever qualifying.
+- **Resume refresh** (`ap2_max_session_age_min`, off by default since 2026-12-08): audio
+  resuming after at least 15 s of silence on a session older than that is given a fresh
+  session first. The 15 s keep the gap between two tracks from ever qualifying. It was
+  on (30 min) until an announcement lost its first 1.4 s of 3 to the rebuild it caused;
+  what resumes after a pause is often an announcement, and the idle refresh already
+  keeps a silent session young.
 
 "Audible" is judged in the RT relay on what each receiver is actually sent (announcement
 mixed in), as a peak above −66 dBFS; the relay stamps it in atomics and wakes the group

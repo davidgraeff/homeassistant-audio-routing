@@ -722,7 +722,7 @@ The group-wide sendspin timing knobs, and the AirPlay-2 session refresh. Every f
 the `PUT` is optional; an absent one is left as it is.
 
 ```json
-{ "group_lead_ms": 180, "opus_floor_ms": 40, "ap2_idle_refresh_min": 10, "ap2_max_session_age_min": 30 }
+{ "group_lead_ms": 180, "opus_floor_ms": 40, "ap2_idle_refresh_min": 10, "ap2_max_session_age_min": 0 }
 ```
 
 * **`group_lead_ms`** — the head start every group gets, over what its members ask for.
@@ -742,8 +742,9 @@ the `PUT` is optional; an absent one is left as it is.
   young session with no rebuild in its way. Default **10**, `0` = never.
 * **`ap2_max_session_age_min`** — when audio resumes after at least 15 s of silence on a
   session older than this many minutes, that receiver's session is rebuilt first, which
-  costs the start of the music a fraction of a second (up to ~1.4 s on a receiver that
-  ignores TEARDOWN). Default **30**, `0` = never.
+  costs the start of the audio a fraction of a second (up to ~1.4 s on a receiver that
+  ignores TEARDOWN). Default **0** (never): what resumes after a pause is often an
+  announcement, and a rebuild swallows its first words.
 
   Both exist because a receiver can sit on a long-lived session that every check calls
   healthy and still render nothing (see

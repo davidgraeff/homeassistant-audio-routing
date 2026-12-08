@@ -184,10 +184,12 @@ struct SyncConfig {
 pub const DEFAULT_AP2_IDLE_REFRESH_MIN: u32 = 10;
 
 /// Default for the AirPlay-2 **resume refresh**: when audio resumes after a pause on a
-/// session older than this many minutes, the session is rebuilt first. The safety net
-/// for a pause too short for the idle refresh to have run; it costs one rebuild at the
-/// start of the music.
-pub const DEFAULT_AP2_MAX_SESSION_AGE_MIN: u32 = 30;
+/// session older than this many minutes, the session is rebuilt first. Off by default:
+/// the rebuild costs the start of whatever resumes, and what resumes after a short pause
+/// is most often an announcement — on a Yamaha WX-021 the first 1.4 s of a 3 s
+/// announcement went into the rebuild (2026-12-08). The idle refresh already keeps a
+/// silent session young.
+pub const DEFAULT_AP2_MAX_SESSION_AGE_MIN: u32 = 0;
 
 /// Largest value either AirPlay-2 refresh setting accepts: one day.
 pub const AP2_REFRESH_MAX_MIN: u32 = 24 * 60;
@@ -764,12 +766,13 @@ mod tests {
     /// before the setting existed, which is every installed one — and 0 switches each
     /// rule off on its own.
     #[test]
-    fn ap2_session_refresh_defaults_on_and_zero_turns_it_off() {
+    fn ap2_idle_refresh_defaults_on_resume_refresh_off_and_zero_turns_either_off() {
         let path = temp_path("ap2-refresh");
         std::fs::write(&path, r#"{"group_lead_ms": 180}"#).unwrap();
         let mut s = SyncSettings::load(&path).unwrap();
         assert_eq!(s.ap2_idle_refresh_min(), DEFAULT_AP2_IDLE_REFRESH_MIN);
-        assert_eq!(s.ap2_max_session_age_min(), DEFAULT_AP2_MAX_SESSION_AGE_MIN);
+        assert_eq!(DEFAULT_AP2_IDLE_REFRESH_MIN, 10);
+        assert_eq!(s.ap2_max_session_age_min(), 0, "the resume refresh swallows the start of announcements");
 
         s.set_ap2_idle_refresh_min(0).unwrap();
         s.set_ap2_max_session_age_min(100_000).unwrap();
