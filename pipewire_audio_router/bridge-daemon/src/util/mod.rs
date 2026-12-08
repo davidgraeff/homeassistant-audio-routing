@@ -9,7 +9,8 @@
 //! is created at runtime through the API and persisted in `store/`.
 //! [`host_assessment`] answers "is this machine strong enough for realtime
 //! multi-room audio?" once at boot. [`tls`] picks the one rustls crypto provider
-//! the whole process uses.
+//! the whole process uses. [`resources`] watches the daemon's own open files and
+//! threads, so a leak is reported long before it takes the API down.
 //!
 //! Nothing here may depend on another module of this crate. That is the entry
 //! condition: a helper that needs the registry or a store is not a util, it is a
@@ -18,4 +19,5 @@
 pub(crate) mod host_assessment;
 pub(crate) mod locks;
 pub(crate) mod node_names;
+pub(crate) mod resources;
 pub(crate) mod tls;

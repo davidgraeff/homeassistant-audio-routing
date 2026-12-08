@@ -433,6 +433,18 @@ export interface HostAssessment {
   note: string;
 }
 
+/** The daemon's own open files and threads (`util/resources.rs`). */
+export interface ResourceStatus {
+  open_files: number | null;
+  open_files_limit: number | null;
+  threads: number | null;
+  /** Lowest counts in the first 30 minutes after start; null until then. */
+  baseline_open_files: number | null;
+  baseline_threads: number | null;
+  /** Sentences for a person (likely leak, limit nearly reached); empty when all is well. */
+  warnings: string[];
+}
+
 /** Diagnostics status snapshot (`/api/status`). */
 export interface StatusInfo {
   version: string;
@@ -447,6 +459,8 @@ export interface StatusInfo {
   routes: number;
   /** Host capability / weak-system assessment. */
   host: HostAssessment;
+  /** The daemon's own open files and threads; absent from daemons older than 2026-12. */
+  resources?: ResourceStatus;
 }
 
 // ---- Latency alignment (align/calibrate.rs) ------------------------------

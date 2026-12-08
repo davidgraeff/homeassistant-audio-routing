@@ -211,6 +211,8 @@ pub(crate) struct StatusInfo {
     pub(crate) routes: usize,
     /// Host capability / weak-system assessment (CPU, RAM, RT scheduling).
     pub(crate) host: crate::util::host_assessment::HostAssessment,
+    /// The daemon's own open files and threads, and any warning about them.
+    pub(crate) resources: crate::util::resources::ResourceStatus,
 }
 
 pub(crate) async fn get_status(State(state): State<AppState>) -> Json<StatusInfo> {
@@ -227,5 +229,6 @@ pub(crate) async fn get_status(State(state): State<AppState>) -> Json<StatusInfo
         sendspin_devices,
         routes,
         host: crate::util::host_assessment::assess(),
+        resources: crate::util::resources::status(),
     })
 }

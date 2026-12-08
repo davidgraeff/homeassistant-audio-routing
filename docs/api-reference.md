@@ -54,7 +54,7 @@ handler name, which is the authoritative place to check the exact body shape.
 | `GET` | `/health` | plain-text liveness |
 | `GET` | `/api/events` | **the** push socket — every live feed, topics subscribed by message |
 | `GET` | `/api/nodes` | raw PipeWire node/port snapshot |
-| `GET` | `/api/status` | daemon status summary (`get_status`) |
+| `GET` | `/api/status` | daemon status summary (`get_status`): version, uptime, counts, host assessment, and `resources` — the daemon's own open files and threads with their after-start baseline and `warnings` (likely leak, more than half the open-file limit; `util/resources.rs`) |
 | `GET`/`PUT` | `/api/settings` | daemon settings (`get_settings` / `set_settings`) |
 | `GET`/`PUT` | `/api/sync/settings` | group lead, Opus send-ahead floor, AirPlay-2 session refresh (`get_sync_settings` / `set_sync_settings`) |
 | `GET` | `/api/outputs` | your outputs (adopted) + live state |

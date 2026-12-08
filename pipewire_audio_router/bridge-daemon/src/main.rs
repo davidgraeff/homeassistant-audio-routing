@@ -69,35 +69,11 @@ fn main() -> anyhow::Result<()> {
         ))
         .init();
 
-    raise_open_file_limit();
+    crate::util::resources::set_open_file_limit();
 
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { sources, routing, static_dir, listen } => serve(&sources, &routing, &static_dir, &listen),
-    }
-}
-
-/// Raise the soft limit on open files to the hard limit.
-///
-/// The container starts the daemon with a soft limit of 1024 (hard 524288). Every
-/// AirPlay session, sendspin client, PipeWire stream and HTTP connection holds
-/// descriptors, and running out does not fail one thing: `accept` fails, so the API
-/// stops answering while the rest limps on (2026-12-08, after a leak in the AirPlay
-/// release path). The hard limit is there to be used.
-fn raise_open_file_limit() {
-    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: getrlimit/setrlimit only read and write the struct passed to them.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 || lim.rlim_cur >= lim.rlim_max {
-            return;
-        }
-        let before = lim.rlim_cur;
-        lim.rlim_cur = lim.rlim_max;
-        if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) == 0 {
-            tracing::info!("open file limit raised from {before} to {}", lim.rlim_cur);
-        } else {
-            tracing::warn!("could not raise the open file limit from {before}: {}", std::io::Error::last_os_error());
-        }
     }
 }
 
@@ -345,6 +321,9 @@ fn serve(sources_path: &Path, routing_path: &Path, static_dir: &Path, listen: &s
         // us): presence follows the advert, debounced, with an established session
         // as proof of life. Without this a target seen once stayed "online" forever.
         outputs::pwsink::target_liveness::spawn(pw_targets.clone(), changes.clone());
+        // The daemon's own open files and threads, sampled once a minute: a leak is
+        // reported in the log and /api/status long before it reaches the limit.
+        crate::util::resources::spawn();
 
         // Let device-reported sendspin volume changes (outputs/sendspin/server.rs) nudge
         // the routing-matrix WebSocket, so the UI slider syncs live to a physical

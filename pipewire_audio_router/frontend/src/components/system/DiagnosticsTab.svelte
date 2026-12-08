@@ -149,6 +149,40 @@
   </div>
 {/if}
 
+{#if status?.resources}
+  {@const res = status.resources}
+  <div class="card">
+    <div class="row" style="justify-content:space-between; align-items:center">
+      <h2 style="margin:0">Resources</h2>
+      <span class="badge {res.warnings.length ? 'warn' : 'on'}">{res.warnings.length ? 'check' : 'normal'}</span>
+    </div>
+    <p class="card-sub" style="margin-top:6px">
+      The daemon's own open files and threads, checked once a minute. A count that keeps
+      rising is a leak; at the open-file limit the API stops answering.
+    </p>
+    <dl class="status-grid">
+      <div>
+        <dt>Open files</dt>
+        <dd>{res.open_files ?? '–'}{#if res.open_files_limit} <span class="muted" style="font-size:0.85rem">of {res.open_files_limit}</span>{/if}</dd>
+      </div>
+      <div><dt>Threads</dt><dd>{res.threads ?? '–'}</dd></div>
+      <div>
+        <dt>After start</dt>
+        <dd style="font-size:1rem">
+          {#if res.baseline_open_files !== null}
+            {res.baseline_open_files} files, {res.baseline_threads} threads
+          {:else}
+            measuring (first 30 min)
+          {/if}
+        </dd>
+      </div>
+    </dl>
+    {#each res.warnings as w}
+      <p class="muted" style="font-size:0.85rem; margin:10px 0 0"><span class="badge warn">warning</span> {w}</p>
+    {/each}
+  </div>
+{/if}
+
 {#if ap2.length}
   <div class="card">
     <h2 style="margin:0">AirPlay-2 receiver capabilities</h2>
