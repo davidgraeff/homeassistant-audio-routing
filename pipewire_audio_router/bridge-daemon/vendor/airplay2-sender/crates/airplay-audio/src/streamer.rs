@@ -134,18 +134,29 @@ enum SenderMessage {
     Stop,
 }
 
-/// Sleep until an absolute deadline using the best available method.
+/// Sleep until an absolute `CLOCK_MONOTONIC_RAW` deadline using the best available method.
+///
+/// Deadlines are kept on the raw clock because the PT=87 anchors and the PTP
+/// grandmaster are on it: pacing on `CLOCK_MONOTONIC`, which NTP slews against the raw
+/// clock, would send audio a few ppm faster or slower than the anchors say it plays,
+/// and that is exactly how an AirPlay receiver drifts away from the Sendspin speakers
+/// of its group. `clock_nanosleep` cannot sleep on the raw clock, so the time left is
+/// converted into a `CLOCK_MONOTONIC` deadline just before sleeping; over a few
+/// milliseconds the two clocks differ by nanoseconds.
 ///
 /// On Linux with SCHED_FIFO, `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)`
 /// provides ~10-50μs precision regardless of CONFIG_HZ. On other platforms,
 /// falls back to spin_sleep.
 #[cfg(target_os = "linux")]
 fn precise_sleep_until(deadline_ns: u64) {
-    use std::mem;
-
+    let raw_now = monotonic_now_ns();
+    if deadline_ns <= raw_now {
+        return;
+    }
+    let mono_deadline = clock_ns(libc::CLOCK_MONOTONIC) + (deadline_ns - raw_now);
     let ts = libc::timespec {
-        tv_sec: (deadline_ns / 1_000_000_000) as libc::time_t,
-        tv_nsec: (deadline_ns % 1_000_000_000) as libc::c_long,
+        tv_sec: (mono_deadline / 1_000_000_000) as libc::time_t,
+        tv_nsec: (mono_deadline % 1_000_000_000) as libc::c_long,
     };
 
     unsafe {
@@ -159,15 +170,21 @@ fn precise_sleep_until(deadline_ns: u64) {
     }
 }
 
-/// Get current CLOCK_MONOTONIC time in nanoseconds.
 #[cfg(target_os = "linux")]
-fn monotonic_now_ns() -> u64 {
+fn clock_ns(clock: libc::clockid_t) -> u64 {
     use std::mem;
     unsafe {
         let mut ts: libc::timespec = mem::zeroed();
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts as *mut _);
+        libc::clock_gettime(clock, &mut ts as *mut _);
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
     }
+}
+
+/// Current `CLOCK_MONOTONIC_RAW` in nanoseconds — the clock the sender paces on and
+/// the PTP grandmaster advertises (see [`precise_sleep_until`]).
+#[cfg(target_os = "linux")]
+fn monotonic_now_ns() -> u64 {
+    clock_ns(libc::CLOCK_MONOTONIC_RAW)
 }
 
 /// A send target for the dedicated sender thread.
@@ -1262,14 +1279,14 @@ async fn run_streamer(
                 // Extract PTP sync mode state before borrowing rtp_sender
                 let use_ptp_sync = guard.use_ptp_sync;
                 let ptp_clock_id = guard.ptp_master_clock_id;
-                // PT=87 anchors must be in the grandmaster's CLOCK_MONOTONIC
-                // timeline (libairptp) — NOT the epoch wall clock used for NTP.
-                // CLOCK_MONOTONIC in ns — the same timeline the daemon's libairptp
-                // grandmaster advertises (PT=87 anchors must match it). Inlined
-                // here after libairptp was removed from this vendored copy.
+                // PT=87 anchors must be in the grandmaster's timeline (libairptp)
+                // — NOT the epoch wall clock used for NTP. That timeline is
+                // CLOCK_MONOTONIC_RAW, which the sender thread also paces on and
+                // the bridge's Sendspin timeline runs on (see precise_sleep_until).
+                // Inlined here after libairptp was removed from this vendored copy.
                 let ptp_mono_ns = {
                     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-                    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+                    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) };
                     (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64) + guard.render_delay_ns
                 };
 
@@ -1414,6 +1431,22 @@ async fn run_streamer(
 mod tests {
     use super::*;
     use airplay_core::StreamConfig;
+
+    /// Pacing deadlines are on the raw clock; the sleep that serves them is on
+    /// CLOCK_MONOTONIC. It must still wake at (not before) the raw deadline.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_raw_deadline_is_slept_to_and_not_past_by_much() {
+        let deadline = monotonic_now_ns() + 5_000_000;
+        precise_sleep_until(deadline);
+        let woke = monotonic_now_ns();
+        assert!(woke >= deadline, "woke {} ns early", deadline - woke);
+        assert!(woke - deadline < 50_000_000, "woke {} ms late", (woke - deadline) / 1_000_000);
+        // A deadline in the past returns at once.
+        let start = monotonic_now_ns();
+        precise_sleep_until(start - 1_000_000);
+        assert!(monotonic_now_ns() - start < 5_000_000);
+    }
 
     fn test_config() -> StreamConfig {
         StreamConfig::default()

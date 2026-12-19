@@ -102,7 +102,11 @@ current_time_get(void)
   struct timespec now;
   struct ptp_timestamp out;
 
-  clock_gettime(CLOCK_MONOTONIC, &now);
+  // CLOCK_MONOTONIC_RAW, not CLOCK_MONOTONIC: the bridge's Sendspin timeline runs on
+  // the raw clock, and NTP slews CLOCK_MONOTONIC against it (-5 ppm measured, ~19 ms
+  // an hour), which put AirPlay receivers and Sendspin speakers in one group apart.
+  // The audio anchors (airplay-audio's streamer) read the same clock.
+  clock_gettime(CLOCK_MONOTONIC_RAW, &now);
   out.seconds_hi = ((uint64_t)now.tv_sec) >> 32;
   out.seconds_low = (uint32_t)now.tv_sec;
   out.nanoseconds = (uint32_t)now.tv_nsec;

@@ -1095,3 +1095,25 @@ module's code is `have_ssrc = !ignore_ssrc` guarding the only SSRC rejection pat
 there is, so `true` means a sender restart with a fresh SSRC is accepted
 seamlessly. It is `DEFAULT_RTP_IGNORE_SSRC` in `sources/rtp.rs`, and the
 "cheap experiment" of setting it false would *add* a way to drop packets.
+
+## AirPlay 2 keeps time on `CLOCK_MONOTONIC_RAW`, like Sendspin
+
+One group can mix AirPlay 2 receivers and Sendspin speakers, so both protocols
+have to agree on how long a second is. Sendspin's timeline runs on
+`CLOCK_MONOTONIC_RAW` (`DefaultClock` in the sendspin crate). AirPlay used
+`CLOCK_MONOTONIC` in three places: the libairptp grandmaster's timestamps, the
+PT=87 anchors the streamer sends once a second, and the sender thread's pacing.
+NTP slews `CLOCK_MONOTONIC` against the raw clock; on the HA host that was
+−5.2 ppm (measured 2026-12-19), so every AirPlay receiver drifted about 19 ms an
+hour away from its Sendspin groupmates and only a new session put it back.
+
+All three now read the raw clock. Pacing has to move with the anchors: an anchor
+is "now" when a packet is prepared, so a sender paced on the slewed clock would
+still hand out audio a few ppm off what the anchors promise. `clock_nanosleep`
+cannot sleep on `CLOCK_MONOTONIC_RAW`, so `precise_sleep_until` keeps raw
+deadlines and converts the time left into a `CLOCK_MONOTONIC` deadline just before
+sleeping; over one 8 ms packet the two clocks differ by nanoseconds.
+
+This removes the host's share of the drift only. A receiver that ignores the
+anchors after the first and runs on its own clock (suspected of the Yamaha WX-021,
+which never answers PTP either) drifts at its own rate regardless.

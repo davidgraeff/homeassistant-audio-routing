@@ -81,14 +81,16 @@ extern "C" {
     fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
 }
 
-/// Absolute `CLOCK_MONOTONIC` in nanoseconds — the exact clock libairptp
+/// Absolute `CLOCK_MONOTONIC_RAW` in nanoseconds — the exact clock libairptp
 /// advertises as grandmaster. AP2 audio PT=87 anchors must use this so the
-/// receiver's slaved clock and the anchor share one timeline.
+/// receiver's slaved clock and the anchor share one timeline. It is also the clock
+/// the Sendspin timeline runs on, so AirPlay and Sendspin members of one group keep
+/// one notion of a second: `CLOCK_MONOTONIC` is slewed by NTP against it.
 pub fn monotonic_ns() -> u64 {
     let mut ts = Timespec::default();
     // SAFETY: valid timespec pointer.
     unsafe {
-        clock_gettime(1 /* CLOCK_MONOTONIC */, &mut ts)
+        clock_gettime(4 /* CLOCK_MONOTONIC_RAW */, &mut ts)
     };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
@@ -362,6 +364,20 @@ mod tests {
         // No bind — just proves the C library links and a symbol is callable.
         let _ = errmsg();
         assert!(monotonic_ns() > 0);
+    }
+
+    #[test]
+    fn the_grandmaster_clock_is_the_raw_clock_sendspin_uses() {
+        let raw = || {
+            let mut ts = Timespec::default();
+            // SAFETY: valid timespec pointer.
+            unsafe { clock_gettime(4 /* CLOCK_MONOTONIC_RAW */, &mut ts) };
+            ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+        };
+        let before = raw();
+        let ours = monotonic_ns();
+        let after = raw();
+        assert!(before <= ours && ours <= after, "{before} <= {ours} <= {after}");
     }
 
     #[test]
