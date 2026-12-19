@@ -263,9 +263,17 @@ class SharedCookieJar:
         from yt_dlp.cookies import YoutubeDLCookieJar
         self.jar = YoutubeDLCookieJar(path)
         if os.access(path, os.R_OK):
-            self.jar.load()
+            try:
+                self.jar.load()
+                log(f'cookie jar loaded: {path} ({len(self.jar)} cookies)')
+            except Exception as e:  # noqa: BLE001 — a broken jar must not take the resolver down
+                # An empty or damaged file used to crash the daemon at start, every
+                # respawn (2026-12-19: a jar emptied by a save cut short). Resolving
+                # anonymously still plays most songs, and a jar pushed or uploaded
+                # later is picked up by refresh_if_pushed().
+                self.jar.clear()
+                log(f'cookie jar {path} is unusable ({e}) — resolving anonymously until a new one is pushed')
             self._hash = self._digest()
-            log(f'cookie jar loaded: {path} ({len(self.jar)} cookies)')
         else:
             log(f'cookie jar {path} is not readable — resolving anonymously')
         self._saved_at = time.monotonic()
@@ -319,10 +327,23 @@ class SharedCookieJar:
         with self.lock:
             if not force and time.monotonic() - self._saved_at < COOKIE_SAVE_INTERVAL_S:
                 return
+            # Never write an empty jar over the file: that is what a failed load
+            # leaves in memory, and the file may still be worth a look.
+            if len(self.jar) == 0:
+                return
+            # Written next to the file and renamed over it, so a save cut short (the
+            # container stopping mid-write) leaves the old jar, not an empty file.
+            tmp = f'{self.path}.tmp'
             try:
-                self.jar.save()
+                self.jar.save(tmp)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self.path)
             except Exception as e:  # noqa: BLE001 — a failed save must not fail a resolve
                 log(f'could not save cookies to {self.path}: {e}')
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
                 return
             self._saved_at = time.monotonic()
             # Record what we just wrote, or the next resolve reads our own write as a

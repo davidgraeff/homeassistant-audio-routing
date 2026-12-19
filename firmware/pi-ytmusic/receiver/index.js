@@ -40,6 +40,7 @@ import Activity, { SOURCES } from './activity.js';
 import { routeMusicLaunches } from './dialtheme.js';
 import { overrideScreenIdentity } from './screenidentity.js';
 import { acknowledgeHonestly } from './loungeack.js';
+import { sendScreenSecrets } from './screensecret.js';
 import { AlreadyRunningError } from './singleton.js';
 
 /** Interfaces that must never be advertised over DIAL. */
@@ -379,6 +380,12 @@ async function main() {
   // Reports the receiver sends on its own must not acknowledge Lounge messages it has not
   // received, or remotes stop following after its first song change (loungeack.js).
   await acknowledgeHonestly({ logger: console });
+  // YouTube refuses a screen's session without its screen id secret, which the library
+  // neither asks for nor sends (screensecret.js).
+  await sendScreenSecrets({
+    file: path.join(process.env.YTCR_STATE_DIR || process.cwd(), 'screen-secrets.json'),
+    logger: console,
+  });
   await overrideScreenIdentity(path.join(process.env.YTCR_STATE_DIR || process.cwd(), 'screen.json'),
     { logger: console });
   await routeMusicLaunches({
