@@ -402,6 +402,33 @@ pub(crate) fn build_device(ip: IpAddr) -> Device {
 /// Connect + pair + SETUP + RECORD + start a live realtime-ALAC stream to one
 /// receiver at `rate` Hz, **retrying a fresh connect** on a transient failure.
 ///
+/// The least time between releasing a receiver's session and opening its next one.
+///
+/// A receiver's AirPlay stack frees a session on its own schedule, and a new session
+/// that arrives first can wedge it: on 2026-12-19 unlinking and relinking the Pioneer
+/// VSX-934 within 0.7 s opened two sessions back to back, and from then on its port
+/// 7000 accepted connections but never answered again — not even `GET /info` — until
+/// it was unplugged (an eISCP power cycle does not restart its network module). A short
+/// wait costs a rapid relink or a resync a few seconds and nothing else.
+const AP2_RECONNECT_GAP: Duration = Duration::from_secs(3);
+
+/// When each receiver's last session was released, by node name.
+fn released_at() -> &'static Mutex<HashMap<String, Instant>> {
+    static RELEASED: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    RELEASED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record that `node_name`'s session was just released (TEARDOWN sent or given up on).
+fn note_released(node_name: &str) {
+    released_at().lock().unwrap_or_else(|e| e.into_inner()).insert(node_name.to_string(), Instant::now());
+}
+
+/// How much longer a connect must wait so it starts at least `gap` after the release.
+fn remaining_gap(released: Option<Instant>, now: Instant, gap: Duration) -> Option<Duration> {
+    let wait = gap.checked_sub(now.saturating_duration_since(released?))?;
+    (!wait.is_zero()).then_some(wait)
+}
+
 /// The killer case is the "initial session": a cold receiver (or one whose prior
 /// RTSP session hasn't been released) times out pairing/events/RECORD on the first
 /// try and, on the second — clean — attempt, connects fine. So we try up to
@@ -417,6 +444,11 @@ async fn connect_one(
     rate: u32,
     feeds: &Feeds,
 ) -> Result<(Connection, mpsc::Receiver<f32>), ConnectFail> {
+    let released = released_at().lock().unwrap_or_else(|e| e.into_inner()).get(node_name).copied();
+    if let Some(wait) = remaining_gap(released, Instant::now(), AP2_RECONNECT_GAP) {
+        tracing::info!("AP2: waiting {} ms before connecting to '{node_name}' ({ip}) — its last session closed just now", wait.as_millis());
+        tokio::time::sleep(wait).await;
+    }
     let mut last: Option<ConnectFail> = None;
     for attempt in 0..AP2_CONNECT_ATTEMPTS {
         if attempt > 0 {
@@ -543,6 +575,7 @@ async fn abandon(conn: &mut Connection, node_name: &str) {
             AP2_TEARDOWN_TIMEOUT
         );
     }
+    note_released(node_name);
 }
 
 /// Apply one control command to whichever of this group's connections it names,
@@ -742,6 +775,7 @@ async fn detach_member(
             );
         }
         // `c` drops here either way, closing the RTSP socket.
+        note_released(name);
     }
     ctx.control.lock().await.unregister(name);
     crate::outputs::overlay_mixer::OverlayMixer::global().clear_output_rate(name);
@@ -916,6 +950,7 @@ async fn teardown(conns: Vec<(String, Connection)>, fwd_tasks: Vec<(String, toki
         }
         // `c` drops here whether or not the round trips finished — closing the RTSP
         // socket and releasing the sender/producer threads.
+        note_released(&name);
     }
     tracing::info!("AP2 group: senders stopped");
 }
@@ -1336,6 +1371,25 @@ mod tests {
     /// The ALAC cookie's trailing four bytes are the sample rate, and the SETUP
     /// `audioFormat` bit has to agree with them — a mismatch is a receiver that accepts
     /// the session and plays noise.
+    #[test]
+    fn a_connect_waits_out_the_gap_after_a_release_and_only_then() {
+        let gap = Duration::from_secs(3);
+        let released = Instant::now();
+        assert_eq!(remaining_gap(None, released, gap), None, "never released: connect at once");
+        assert_eq!(remaining_gap(Some(released), released, gap), Some(gap));
+        assert_eq!(remaining_gap(Some(released), released + Duration::from_millis(700), gap), Some(Duration::from_millis(2300)));
+        assert_eq!(remaining_gap(Some(released), released + gap, gap), None);
+        assert_eq!(remaining_gap(Some(released), released + Duration::from_secs(60), gap), None);
+    }
+
+    #[test]
+    fn a_release_is_remembered_per_receiver() {
+        note_released("ap2-test-released");
+        let map = released_at().lock().unwrap();
+        assert!(map.get("ap2-test-released").is_some_and(|t| t.elapsed() < Duration::from_secs(1)));
+        assert!(map.get("ap2-test-never").is_none());
+    }
+
     #[test]
     fn the_alac_cookie_carries_the_rate_it_was_asked_for() {
         assert_eq!(alac_cookie(44_100)[20..24], 44_100u32.to_be_bytes());

@@ -232,7 +232,7 @@ below had to be measured.
 | 48 kHz realtime ALAC | **accepts the SETUP, then stops rendering after seconds** | ran at 48 kHz without complaint |
 | TEARDOWN on reconnect | routinely misses the 1 s budget | answers promptly |
 | Firmware measured | 2.06 (`Dec 4 2023`), Linux 3.10.100 | `1.08/21609ALP` |
-| Other | — | AirTunes can wedge until a **mains** power cycle ([probe.rs](../bridge-daemon/src/outputs/ap2/probe.rs)) |
+| Other | — | AirTunes can wedge until a **mains** power cycle ([probe.rs](../bridge-daemon/src/outputs/ap2/probe.rs)); an eISCP `PWR00`/`PWR01` does not restart it (2026-12-19). Two sessions back to back (a relink within 0.7 s) wedged it, so every receiver now gets `AP2_RECONNECT_GAP` (3 s) between a release and its next session |
 
 Two consequences are now baked into the code:
 
