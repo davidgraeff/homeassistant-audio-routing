@@ -46,7 +46,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from . import PipewireRouterCoordinator
-from .api import AnnouncementGroup, MusicGroup, NowPlaying, RoutingMatrix, RoutingNode
+from .api import AnnouncementGroup, MusicGroup, NowPlaying, RoutingMatrix, RoutingNode, SourceControl
 from .const import ATTR_SOURCE, DOMAIN, SERVICE_LINK, SERVICE_UNLINK, SOURCE_NONE
 from .pwsink_hosts import async_find_pwsink_host_device
 from .source_control import ControlState, ControlTrack, SourceControlError
@@ -307,6 +307,45 @@ def _output_node_names(coordinator: PipewireRouterCoordinator) -> list[str]:
     return [o.node_name for o in coordinator.routing.outputs]
 
 
+def _source_unique_id(entry: ConfigEntry, node_name: str) -> str:
+    return f"{entry.entry_id}_src_{node_name}"
+
+
+def _moves_an_entity(hass: HomeAssistant, entry: ConfigEntry, control: SourceControl) -> bool:
+    """Whether a controllable source's entity is registered under one of its previous
+    node names and not yet under its current one."""
+    registry = er.async_get(hass)
+    if registry.async_get_entity_id("media_player", DOMAIN, _source_unique_id(entry, control.node_name)):
+        return False
+    return any(
+        registry.async_get_entity_id("media_player", DOMAIN, _source_unique_id(entry, old)) for old in control.previous_node_names
+    )
+
+
+async def _move_source_entity(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    control: SourceControl,
+    leaving: list[CoordinatorEntity],
+    new_entity: CoordinatorEntity,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Give the entity of a source's previous node name to its current one: the old
+    entity object leaves (without touching the registry), the registry entry takes the
+    new unique id, and the new entity is added onto it — keeping its entity id."""
+    registry = er.async_get(hass)
+    new_uid = _source_unique_id(entry, control.node_name)
+    for old_entity in leaving:
+        if old_entity.hass is not None:
+            await old_entity.async_remove(force_remove=True)
+    for old in control.previous_node_names:
+        entity_id = registry.async_get_entity_id("media_player", DOMAIN, _source_unique_id(entry, old))
+        if entity_id and not registry.async_get_entity_id("media_player", DOMAIN, new_uid):
+            registry.async_update_entity(entity_id, new_unique_id=new_uid)
+            _LOGGER.info("moved %s from source %s to %s", entity_id, old, control.node_name)
+    async_add_entities([new_entity])
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     coordinator: PipewireRouterCoordinator = hass.data[DOMAIN][entry.entry_id]
 
@@ -333,10 +372,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 key = f"out:{name}"
                 if key not in entities:
                     desired[key] = PipewireRouterMediaPlayer(hass, coordinator, entry, name)
-        for name in coordinator.source_controls:
+        for name, control in coordinator.source_controls.items():
             key = f"src:{name}"
-            if key not in entities:
-                desired[key] = ControlledSourceMediaPlayer(coordinator, entry, name)
+            if key in entities:
+                continue
+            if _moves_an_entity(hass, entry, control):
+                # Its entity existed under an old node name: move it over first, so the
+                # entity id (and every automation using it) stays. The old entity leaves
+                # the map now, or the removal below would delete its registry entry.
+                leaving = [entities.pop(f"src:{old}") for old in control.previous_node_names if f"src:{old}" in entities]
+                entities[key] = ControlledSourceMediaPlayer(coordinator, entry, name)
+                hass.async_create_task(_move_source_entity(hass, entry, control, leaving, entities[key], async_add_entities))
+                continue
+            desired[key] = ControlledSourceMediaPlayer(coordinator, entry, name)
 
         new = list(desired.values())
         for key, ent in desired.items():
@@ -355,6 +403,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             | ({f"out:{n}" for n in _output_node_names(coordinator)} if coordinator.expose_outputs else set())
             | {f"src:{n}" for n in coordinator.source_controls}
             | {key for key in entities if key.startswith("src:") and key[4:] in configured_sources}
+            # The entity of a source that changed kind waits for the new one to take it
+            # over (`_move_source_entity`), even before that one has announced.
+            | {key for key in entities if key.startswith("src:") and key[4:] in coordinator.superseded_sources}
         )
         gone = [key for key in entities if key not in live_keys]
         if gone:

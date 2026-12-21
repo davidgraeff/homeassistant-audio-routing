@@ -144,6 +144,9 @@ class PipewireRouterCoordinator(DataUpdateCoordinator[None]):
         # from each. A source whose last read failed has no entry in `control_states`,
         # which is what makes its media_player unavailable.
         self.source_controls: dict[str, SourceControl] = {}
+        # Node names of sources that changed kind (an RTP stream adopted as a YouTube Music
+        # input): their media_player is kept for the new source to take over.
+        self.superseded_sources: set[str] = set()
         self.control_states: dict[str, ControlState] = {}
         self._control_clients: dict[str, SourceControlClient] = {}
         # Voice-assistant ducking (voice_duck.py). Set in `async_setup_entry`
@@ -230,7 +233,11 @@ class PipewireRouterCoordinator(DataUpdateCoordinator[None]):
             _LOGGER.debug("source controls unavailable: %s", err)
         else:
             usable = {}
+            # Node names a source had before it changed kind: their entities wait for it.
+            self.superseded_sources = {old for control in announced for old in control.previous_node_names}
             for control in announced:
+                if not control.url:
+                    continue  # changed kind, not announced yet: only its previous names count
                 if control.protocol != CONTROL_PROTOCOL:
                     _LOGGER.warning(
                         "%s announces control protocol %s, this integration speaks %s — not driving it",

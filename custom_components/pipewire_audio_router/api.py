@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from urllib.parse import quote
 
@@ -189,6 +189,10 @@ class SourceControl:
     url: str
     features: list[str]
     protocol: int = 1
+    # Node names the source had before it changed kind (`previous_node_names`): the
+    # YouTube Music stream that arrived over RTP and is now an input of its own. The
+    # entity made for the old name is moved to the new one rather than replaced.
+    previous_node_names: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -491,19 +495,28 @@ class PipewireRouterApiClient:
     async def async_get_source_controls(self) -> list[SourceControl]:
         """Every source whose producer announced a control API (`GET /api/sources`,
         `control`). Empty for a daemon that predates announcements — the field is simply
-        absent there."""
+        absent there.
+
+        Also, with an empty `url`, every source that changed kind and has *not* announced
+        (yet): its `previous_node_names` say which entity must be kept for it to take over —
+        the YouTube Music input in the seconds between the old receiver going and the new
+        one announcing."""
         controls = []
         for src in await self._async_list_sources():
             control = src.get("control")
-            if not isinstance(control, dict) or not control.get("url"):
+            previous = [str(n) for n in src.get("previous_node_names") or []]
+            announced = isinstance(control, dict) and bool(control.get("url"))
+            if not announced and not previous:
                 continue
+            control = control if announced else {}
             controls.append(
                 SourceControl(
                     node_name=str(src.get("node_name") or src.get("id")),
                     label=str(src.get("label") or src.get("node_name") or ""),
-                    url=str(control["url"]).rstrip("/"),
+                    url=str(control.get("url") or "").rstrip("/"),
                     features=[str(f) for f in control.get("features") or []],
                     protocol=int(control.get("protocol") or 1),
+                    previous_node_names=previous,
                 )
             )
         return controls

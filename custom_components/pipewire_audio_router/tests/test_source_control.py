@@ -446,3 +446,92 @@ async def test_the_api_client_lists_only_sources_with_a_control():
     assert controls == [
         SourceControl(node_name=NODE, label="YouTube Music", url="http://127.0.0.1:8094", features=["pause", "next"], protocol=1)
     ]
+
+
+async def test_an_adopted_stream_keeps_its_entity_id(hass, producer):
+    """The YouTube Music stream that came over RTP becomes an input of its own: a new node
+    name, but the entity Home Assistant made for the old one moves over, entity id and all."""
+    from homeassistant.helpers import entity_registry as er
+
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "127.0.0.1", "port": 8099})
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    old = registry.async_get_or_create(
+        "media_player", DOMAIN, f"{entry.entry_id}_src_{NODE}", suggested_object_id="youtube_music", config_entry=entry
+    )
+    assert old.entity_id == ENTITY
+    adopted = SourceControl(
+        node_name="youtube-in-youtube-music",
+        label="YouTube Music",
+        url="http://127.0.0.1:8094",
+        features=FEATURES,
+        previous_node_names=[NODE],
+    )
+    routing = RoutingMatrix(
+        sources=[RoutingNode(node_id=22, node_name="youtube-in-youtube-music", display_name="YouTube Music")], outputs=[], links=[]
+    )
+    with _patch_daemon((adopted,)), patch(f"{API}.async_get_routing", new=AsyncMock(return_value=routing)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        moved = registry.async_get(ENTITY)
+        assert moved is not None
+        assert moved.unique_id == f"{entry.entry_id}_src_youtube-in-youtube-music"
+        assert registry.async_get_entity_id("media_player", DOMAIN, f"{entry.entry_id}_src_{NODE}") is None
+        assert hass.states.get(ENTITY) is not None
+        assert hass.states.get(f"{ENTITY}_2") is None
+
+
+async def test_the_api_client_reads_previous_node_names():
+    client = PipewireRouterApiClient.__new__(PipewireRouterApiClient)
+    sources = [
+        {
+            "id": "youtube-music",
+            "label": "YouTube Music",
+            "node_name": "youtube-in-youtube-music",
+            "previous_node_names": [NODE],
+            "control": {"url": "http://127.0.0.1:8094/", "features": ["pause"], "protocol": 1},
+        }
+    ]
+    with patch.object(PipewireRouterApiClient, "_async_list_sources", new=AsyncMock(return_value=sources)):
+        controls = await client.async_get_source_controls()
+    assert controls[0].previous_node_names == [NODE]
+    assert controls[0].url == "http://127.0.0.1:8094"
+
+
+async def test_an_entity_waits_for_the_input_that_takes_it_over(hass, producer):
+    """Live update: the old receiver withdraws, the router adopts its stream, and only seconds
+    later does the new input announce. In between, the old entity must not be deleted."""
+    from homeassistant.helpers import entity_registry as er
+
+    entry, stack = await _setup(hass)
+    with stack:
+        registry = er.async_get(hass)
+        assert registry.async_get(ENTITY).unique_id == f"{entry.entry_id}_src_{NODE}"
+        coordinator = hass.data[DOMAIN][entry.entry_id]
+        new_node = "youtube-in-youtube-music"
+        waiting = SourceControl(node_name=new_node, label="YouTube Music", url="", features=[], previous_node_names=[NODE])
+        empty = RoutingMatrix(sources=[], outputs=[], links=[])
+        with (
+            patch(f"{API}.async_get_source_controls", new=AsyncMock(return_value=[waiting])),
+            patch(f"{API}.async_get_routing", new=AsyncMock(return_value=empty)),
+        ):
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+            assert registry.async_get(ENTITY) is not None, "kept while the new input has not announced"
+        announced = SourceControl(
+            node_name=new_node, label="YouTube Music", url="http://127.0.0.1:8094", features=FEATURES, previous_node_names=[NODE]
+        )
+        routing = RoutingMatrix(
+            sources=[RoutingNode(node_id=22, node_name=new_node, display_name="YouTube Music")], outputs=[], links=[]
+        )
+        with (
+            patch(f"{API}.async_get_source_controls", new=AsyncMock(return_value=[announced])),
+            patch(f"{API}.async_get_routing", new=AsyncMock(return_value=routing)),
+        ):
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+            moved = registry.async_get(ENTITY)
+            assert moved is not None
+            assert moved.unique_id == f"{entry.entry_id}_src_{new_node}"
+            assert hass.states.get(ENTITY) is not None
+            assert hass.states.get(f"{ENTITY}_2") is None
