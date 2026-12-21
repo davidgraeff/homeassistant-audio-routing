@@ -1117,3 +1117,39 @@ sleeping; over one 8 ms packet the two clocks differ by nanoseconds.
 This removes the host's share of the drift only. A receiver that ignores the
 anchors after the first and runs on its own clock (suspected of the Yamaha WX-021,
 which never answers PTP either) drifts at its own rate regardless.
+
+## YouTube Music inputs: configured here, played into this graph directly
+
+The YouTube Music add-on used to be configured in its own options and to send each
+cast stream here over RTP, as an RTP source like the Bluetooth bridge's. Now its
+inputs are sources of this add-on (`kind: "youtube"`, `sources/youtube.rs`), like
+the Spotify devices: name and auto-stop are set on the Sources page, and the
+YouTube Music add-on reads the list (`GET /api/youtube`) and runs one cast target
+per input. Its own page is diagnostics and the YouTube account.
+
+The audio no longer takes RTP. run.sh puts this PipeWire's sockets in `/share`
+(`PIPEWIRE_RUNTIME_DIR`), which both add-ons map, and each of the YouTube Music
+add-on's players is a client of this graph. Measured in a socket test on the HA
+host (2026-12-21, two containers under `docker-default` AppArmor with their own IPC
+namespaces): real-time playback into a fixed node, 48 kHz float, no errors. Gone
+with RTP: the 200 ms jitter buffer, the 16-bit wire format, the rate matching
+between two graphs, and the add-on's own PipeWire, WirePlumber and D-Bus
+(~25 MB). The cost: every add-on that maps `/share` can reach this PipeWire.
+
+Each input's node is a lingering `support.null-audio-sink`, `youtube-in-<id>`,
+created and removed with its source. A sink, because that is what a player links
+to; its *monitor* is the source side, so the routing and the input meter make one
+exception for it (`routing::links_from_monitor`), and the players' own streams
+(`youtube-play-*`) are kept out of the source list. The node exists whether or not
+the add-on runs, so an input is always routable.
+
+A player connected to a PipeWire that restarts never reconnects (it failed every
+following song with "Host is down"), so the add-on watches the socket and restarts
+its players when it is back, each resuming its song where it was; meanwhile
+`--audio-fallback-to-null` keeps the song going silently rather than failing it.
+
+The RTP-era stream is handed over once (`POST /api/youtube/adopt`): the RTP source
+becomes a YouTube input in place — same id, same label — its routing links and
+preset groups move to the new node name, and `previous_node_names` lets Home
+Assistant move the media player it made for the old one. The Raspberry Pi
+receiver, which plays into this router from another machine, stays on RTP.

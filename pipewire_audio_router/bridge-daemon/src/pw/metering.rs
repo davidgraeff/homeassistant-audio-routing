@@ -98,7 +98,8 @@ impl MeterHub {
             if inner.taps.contains_key(name) {
                 continue;
             }
-            match spawn_peak_tap(*id) {
+            // A YouTube Music input is a sink: its level is on its monitor.
+            match spawn_peak_tap(*id, crate::routing::links_from_monitor(name)) {
                 Ok((peak, stop)) => {
                     inner.taps.insert(name.clone(), Tap { peak, node_id: *id, stop: Some(stop) });
                 }
@@ -111,15 +112,15 @@ impl MeterHub {
 /// Spawn a capture that measures the peak of `source_node_id`'s output on a
 /// dedicated thread (mirrors sendspin_capture, but computes a peak instead of
 /// forwarding PCM, and taps a *source*'s output ports rather than a sink's
-/// monitor). Returns the shared peak cell and a stop sender.
-fn spawn_peak_tap(source_node_id: u32) -> Result<(Arc<AtomicU32>, pw::channel::Sender<()>), String> {
+/// monitor, unless `capture_sink`). Returns the shared peak cell and a stop sender.
+fn spawn_peak_tap(source_node_id: u32, capture_sink: bool) -> Result<(Arc<AtomicU32>, pw::channel::Sender<()>), String> {
     let peak = Arc::new(AtomicU32::new(0));
     let (stop_tx, stop_rx) = pw::channel::channel::<()>();
     let peak_for_thread = peak.clone();
     std::thread::Builder::new()
         .name("peak-tap".into())
         .spawn(move || {
-            if let Err(e) = run_tap(source_node_id, peak_for_thread, stop_rx) {
+            if let Err(e) = run_tap(source_node_id, capture_sink, peak_for_thread, stop_rx) {
                 tracing::debug!("peak tap for node {source_node_id} exited: {e}");
             }
         })
@@ -127,21 +128,23 @@ fn spawn_peak_tap(source_node_id: u32) -> Result<(Arc<AtomicU32>, pw::channel::S
     Ok((peak, stop_tx))
 }
 
-fn run_tap(source_node_id: u32, peak: Arc<AtomicU32>, stop_rx: pw::channel::Receiver<()>) -> Result<(), String> {
+fn run_tap(source_node_id: u32, capture_sink: bool, peak: Arc<AtomicU32>, stop_rx: pw::channel::Receiver<()>) -> Result<(), String> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| format!("mainloop: {e}"))?;
     let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| format!("context: {e}"))?;
     let core = context.connect_rc(None).map_err(|e| format!("connect to PipeWire: {e}"))?;
 
-    let stream = pw::stream::StreamBox::new(
-        &core,
-        "bridge-peak-tap",
-        pw::properties::properties! {
+    let stream = pw::stream::StreamBox::new(&core, "bridge-peak-tap", {
+        let mut props = pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Capture",
             *pw::keys::NODE_NAME => "bridge-peak-tap",
-        },
-    )
+        };
+        if capture_sink {
+            props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
+        }
+        props
+    })
     .map_err(|e| format!("create stream: {e}"))?;
 
     let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -205,8 +208,8 @@ fn run_tap(source_node_id: u32, peak: Arc<AtomicU32>, stop_rx: pw::channel::Rece
     .into_inner();
     let mut params = [Pod::from_bytes(&values).ok_or("invalid format pod")?];
 
-    // Direction::Input capturing the source's output ports (no
-    // STREAM_CAPTURE_SINK — that's for tapping a sink's monitor).
+    // Direction::Input capturing the source's output ports — or, with
+    // STREAM_CAPTURE_SINK, a sink's monitor (a YouTube Music input).
     stream
         .connect(
             spa::utils::Direction::Input,

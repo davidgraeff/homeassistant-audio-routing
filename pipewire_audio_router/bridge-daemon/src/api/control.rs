@@ -7,20 +7,14 @@ use super::*;
 
 /// `POST /api/control/report` — a producer announces (or withdraws) its control API.
 ///
-/// Self-identifying like `POST /api/now_playing/report`: the producer knows the UDP port
-/// it transmits to, not the source id this daemon assigned, so the port is resolved
-/// against the source store. `"url": null` withdraws the announcement — what a producer
+/// Self-identifying like `POST /api/now_playing/report`: a YouTube Music input names its
+/// `source_id`; an RTP producer knows the UDP port it transmits to, not the source id
+/// this daemon assigned, so the port is resolved against the source store. `"url": null` withdraws the announcement — what a producer
 /// sends on its way out, so Home Assistant marks it unavailable at once instead of after
 /// the TTL. `404` when no RTP source listens on that port yet: the producer simply keeps
 /// heartbeating, and its first beat after the source is created registers it.
 pub(crate) async fn report_control(State(state): State<AppState>, Json(req): Json<ControlReportRequest>) -> OpResult {
-    let node_name = {
-        let sources = state.sources.lock_recover();
-        sources.list().iter().find(|e| matches!(&e.config, SourceConfig::Rtp(r) if r.port == req.rtp_port)).map(|e| e.node_name())
-    };
-    let Some(node_name) = node_name else {
-        return Err(ApiError::not_found(format!("no RTP source is configured on port {}", req.rtp_port)));
-    };
+    let node_name = reporting_node(&state, req.source_id.as_deref(), req.rtp_port)?;
     let Some(url) = req.url else {
         state.controls.withdraw(&node_name);
         return ok(format!("control endpoint withdrawn for '{node_name}'"));
@@ -49,8 +43,12 @@ pub(crate) fn with_controls(state: &AppState, mut views: Vec<SourceView>) -> Vec
 
 #[derive(Deserialize)]
 pub(crate) struct ControlReportRequest {
-    /// The UDP port this producer's RTP sender transmits to — which source it is.
-    pub(crate) rtp_port: u16,
+    /// Which source it is: a YouTube Music input's id…
+    #[serde(default)]
+    pub(crate) source_id: Option<String>,
+    /// …or the UDP port this producer's RTP sender transmits to.
+    #[serde(default)]
+    pub(crate) rtp_port: Option<u16>,
     /// Base URL of the producer's control API; `null` (or absent) withdraws it.
     #[serde(default)]
     pub(crate) url: Option<String>,

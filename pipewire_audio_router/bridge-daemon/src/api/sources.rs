@@ -38,6 +38,12 @@ pub(crate) struct SourceView {
     pub(crate) rtp: Option<RtpSourceConfig>,
     /// The Spotify config when `kind == spotify`, else `null`.
     pub(crate) spotify: Option<SpotifySourceConfig>,
+    /// The YouTube Music config when `kind == youtube`, else `null`.
+    pub(crate) youtube: Option<YoutubeSourceConfig>,
+    /// Node names this source had before it changed kind (an RTP stream adopted as a
+    /// YouTube input) — for Home Assistant to move the entity it made for the old one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) previous_node_names: Vec<String>,
     /// Who is playing on a running Spotify device. `null` for the other kinds
     /// and for a Spotify source whose device is not running.
     pub(crate) spotify_status: Option<SpotifyStatus>,
@@ -101,10 +107,11 @@ impl BridgeView {
 /// `bridges` is the discovered-bridge set to match an RTP source against; pass an
 /// empty slice to skip (AirPlay sources never match).
 pub(crate) fn source_view(entry: &SourceEntry, present: bool, bridges: &[crate::sources::bt_bridge::BtBridge]) -> SourceView {
-    let (airplay, rtp, spotify) = match &entry.config {
-        SourceConfig::Airplay(a) => (Some(a.clone()), None, None),
-        SourceConfig::Rtp(r) => (None, Some(r.clone()), None),
-        SourceConfig::Spotify(s) => (None, None, Some(s.clone())),
+    let (airplay, rtp, spotify, youtube) = match &entry.config {
+        SourceConfig::Airplay(a) => (Some(a.clone()), None, None, None),
+        SourceConfig::Rtp(r) => (None, Some(r.clone()), None, None),
+        SourceConfig::Spotify(s) => (None, None, Some(s.clone()), None),
+        SourceConfig::Youtube(y) => (None, None, None, Some(y.clone())),
     };
     let bridge =
         rtp.as_ref().and_then(|r| crate::sources::bt_bridge::match_bridge(bridges.iter(), r.port, &r.source_addr)).map(BridgeView::of);
@@ -117,6 +124,8 @@ pub(crate) fn source_view(entry: &SourceEntry, present: bool, bridges: &[crate::
         airplay,
         rtp,
         spotify,
+        youtube,
+        previous_node_names: entry.previous_node_names.clone(),
         spotify_status: None,
         bridge,
         control: None,
@@ -183,6 +192,8 @@ pub(crate) struct CreateSourceRequest {
     pub(crate) rtp: Option<RtpSourceConfig>,
     #[serde(default)]
     pub(crate) spotify: Option<SpotifySourceConfig>,
+    #[serde(default)]
+    pub(crate) youtube: Option<YoutubeSourceConfig>,
 }
 
 /// `PUT /api/sources/{id}` body. All fields optional: `label` renames, and an
@@ -199,6 +210,8 @@ pub(crate) struct UpdateSourceRequest {
     pub(crate) rtp: Option<RtpSourceConfig>,
     #[serde(default)]
     pub(crate) spotify: Option<SpotifySourceConfig>,
+    #[serde(default)]
+    pub(crate) youtube: Option<YoutubeSourceConfig>,
 }
 
 /// A source-CRUD failure. The one convention: the status comes from the kind and the
@@ -251,6 +264,7 @@ pub(crate) async fn create_source(
         SourceKind::Airplay => SourceConfig::Airplay(req.airplay.unwrap_or_default()),
         SourceKind::Rtp => SourceConfig::Rtp(req.rtp.unwrap_or_else(default_rtp_config)),
         SourceKind::Spotify => SourceConfig::Spotify(req.spotify.unwrap_or_default()),
+        SourceKind::Youtube => SourceConfig::Youtube(req.youtube.unwrap_or_default()),
     };
     let entry = {
         let mut store = state.sources.lock_recover();
@@ -281,11 +295,12 @@ pub(crate) async fn update_source(
 ) -> Result<Json<SourceView>, SourceError> {
     // Kind is immutable, so it's derived from whichever config object is present
     // (the store rejects a config whose kind differs from the stored entry's).
-    let config = match (req.airplay, req.rtp, req.spotify) {
-        (Some(a), _, _) => Some(SourceConfig::Airplay(a)),
-        (None, Some(r), _) => Some(SourceConfig::Rtp(r)),
-        (None, None, Some(s)) => Some(SourceConfig::Spotify(s)),
-        (None, None, None) => None,
+    let config = match (req.airplay, req.rtp, req.spotify, req.youtube) {
+        (Some(a), _, _, _) => Some(SourceConfig::Airplay(a)),
+        (None, Some(r), _, _) => Some(SourceConfig::Rtp(r)),
+        (None, None, Some(s), _) => Some(SourceConfig::Spotify(s)),
+        (None, None, None, Some(y)) => Some(SourceConfig::Youtube(y)),
+        (None, None, None, None) => None,
     };
     let entry = {
         let mut store = state.sources.lock_recover();

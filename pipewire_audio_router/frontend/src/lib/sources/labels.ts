@@ -15,6 +15,8 @@ export function kindLabel(kind: SourceKind): string {
       return 'Spotify';
     case 'rtp':
       return 'RTP';
+    case 'youtube':
+      return 'YouTube Music';
   }
 }
 

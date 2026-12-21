@@ -124,8 +124,9 @@ fn serve(sources_path: &Path, routing_path: &Path, static_dir: &Path, listen: &s
         let airplay = list.iter().filter(|e| matches!(e.config, crate::sources::SourceConfig::Airplay(_))).count();
         let rtp = list.iter().filter(|e| matches!(e.config, crate::sources::SourceConfig::Rtp(_))).count();
         let spotify = list.iter().filter(|e| matches!(e.config, crate::sources::SourceConfig::Spotify(_))).count();
+        let youtube = list.iter().filter(|e| matches!(e.config, crate::sources::SourceConfig::Youtube(_))).count();
         tracing::info!(
-            "sources: {} configured ({airplay} AirPlay, {spotify} Spotify, {rtp} RTP) in {}",
+            "sources: {} configured ({airplay} AirPlay, {spotify} Spotify, {youtube} YouTube Music, {rtp} RTP) in {}",
             list.len(),
             sources_path.display()
         );
@@ -633,6 +634,12 @@ async fn spawn_stored_sources(
 
     // Every configured Spotify device, each advertised under its own name.
     crate::sources::spotify::reconcile(spotify, &entries, now_playing).await;
+
+    // One node per YouTube Music input, for the YouTube Music add-on to play into.
+    // Spawned: it first waits for the registry snapshot to catch up with the graph
+    // (the nodes linger across a daemon restart), which must not hold up startup.
+    let (sources, pw, pw_cmd) = (sources.clone(), pw.clone(), pw_cmd.clone());
+    tokio::spawn(async move { crate::sources::youtube::reconcile(&sources, &pw_cmd, &pw).await });
 }
 
 /// Completes on SIGTERM or SIGINT — the trigger for axum's graceful shutdown.

@@ -12,6 +12,25 @@ chmod 700 "$XDG_RUNTIME_DIR"
 # restart boots exactly like a fresh start.
 rm -f "$XDG_RUNTIME_DIR"/pipewire-0 "$XDG_RUNTIME_DIR"/pipewire-0-manager
 
+# PipeWire's sockets go into /share when it is mounted, so the YouTube Music add-on
+# (which maps /share too) can play straight into this graph instead of sending RTP
+# — see bridge-daemon/src/sources/youtube.rs. PIPEWIRE_RUNTIME_DIR moves the sockets
+# only (D-Bus and the rest stay in XDG_RUNTIME_DIR); links from the usual place keep
+# `docker exec … pw-top` and friends working. Without /share (a dev run) nothing
+# changes, and the YouTube inputs report that they cannot play.
+# Best effort: a /share that cannot hold the directory leaves the sockets where they were.
+SHARED_PW_DIR=/share/pipewire-audio-router
+if [ -d /share ] && [ -w /share ]; then
+    [ -e "$SHARED_PW_DIR" ] && [ ! -d "$SHARED_PW_DIR" ] && rm -f "$SHARED_PW_DIR"
+    if mkdir -p "$SHARED_PW_DIR" 2>/dev/null && chmod 700 "$SHARED_PW_DIR"; then
+        export PIPEWIRE_RUNTIME_DIR="$SHARED_PW_DIR"
+        rm -f "$PIPEWIRE_RUNTIME_DIR"/pipewire-0 "$PIPEWIRE_RUNTIME_DIR"/pipewire-0-manager
+    else
+        echo "[run] WARNING: cannot use $SHARED_PW_DIR — the YouTube Music add-on will not be able to play"
+    fi
+fi
+PW_SOCKET_DIR="${PIPEWIRE_RUNTIME_DIR:-$XDG_RUNTIME_DIR}"
+
 # Private per-container D-Bus session bus. Some PipeWire modules probe for
 # a portal/rtkit and fall back gracefully when absent
 # (spikes/01-headless-pipewire.md) — cheap to provide regardless.
@@ -29,9 +48,13 @@ pipewire &
 PIDS=("$!")
 
 for _ in $(seq 1 50); do
-    [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+    [ -S "$PW_SOCKET_DIR/pipewire-0" ] && break
     sleep 0.1
 done
+if [ -n "${PIPEWIRE_RUNTIME_DIR:-}" ]; then
+    ln -sf "$PIPEWIRE_RUNTIME_DIR/pipewire-0" "$XDG_RUNTIME_DIR/pipewire-0"
+    ln -sf "$PIPEWIRE_RUNTIME_DIR/pipewire-0-manager" "$XDG_RUNTIME_DIR/pipewire-0-manager"
+fi
 
 wireplumber &
 PIDS+=("$!")

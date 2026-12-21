@@ -83,6 +83,8 @@ handler name, which is the authoritative place to check the exact body shape.
 | `GET` | `/api/now_playing/{node_name}/artwork` | embedded cover-art bytes |
 | `POST` | `/api/now_playing/report` | self-identifying report from a remote producer |
 | `POST` | `/api/control/report` | a producer announces (or withdraws) where it can be driven from |
+| `GET` | `/api/youtube` | the YouTube Music inputs to run, and the PipeWire socket to play them through — for the YouTube Music add-on |
+| `POST` | `/api/youtube/adopt` | turn the RTP source the YouTube Music add-on used to send to into a YouTube Music input, keeping its routing |
 | `GET` | `/api/sendspin/volumes` | all sendspin volumes |
 | `GET` | `/api/sendspin/delays` | per-device sendspin delays |
 | `GET` | `/api/agents` | paired and pending receiver hosts (diagnostics) |
@@ -404,12 +406,14 @@ seeding) and is managed live here with no restart (`sources/mod.rs`).
 > concurrent sources of each kind**, so every source has an `id` and its own config,
 > and there is one uniform collection API instead of two hard-coded singletons.
 
-Three kinds exist, all running **natively in-process** — no supervised subprocesses:
+Four kinds exist. Three run **natively in-process** — no supervised subprocesses — and
+the fourth is played by another add-on into a node this daemon owns:
 
 | `kind` | Implementation |
 |---|---|
 | `airplay` | native embedded AirPlay/RAOP **receiver** (vendored+patched pure-Rust `shairplay`, `sources/airplay.rs`) — not a `shairport-sync` subprocess |
 | `spotify` | embedded **Spotify Connect** device (librespot, `sources/spotify.rs`); node `spotify-in-<id>` |
+| `youtube` | a **YouTube Music** cast target, run by the [YouTube Music add-on](ytmusic-receiver.md), which plays straight into this daemon's graph (`sources/youtube.rs`); node `youtube-in-<id>` |
 | `rtp` | native `libpipewire-module-rtp-source` (`sources/rtp.rs`), e.g. the [Bluetooth bridge](../firmware/pi-bridge/README.md) |
 
 Creating or updating a source loads/starts it immediately; deleting one unloads it.
@@ -418,8 +422,8 @@ Sendspin, AirPlay-2 and pw-sink **outputs** are auto-discovered, not configured 
 
 ### `GET /api/sources`
 Every configured source, with the kind-specific config **nested** under `airplay`,
-`rtp` or `spotify` (exactly one is non-null) plus the derived `node_name` and the live
-`present` flag. A Spotify source also carries `spotify_status` — see
+`rtp`, `spotify` or `youtube` (exactly one is non-null) plus the derived `node_name` and
+the live `present` flag. A Spotify source also carries `spotify_status` — see
 [Spotify source config](#spotify-source-config-spotify).
 
 ```json
@@ -446,6 +450,10 @@ in practice only the YouTube Music receiver does:
 "control": { "url": "http://127.0.0.1:8094", "features": ["pause", "next", "browse_media"], "protocol": 1 }
 ```
 
+`previous_node_names` appears only on a source that changed kind — an RTP stream adopted
+as a YouTube Music input ([`POST /api/youtube/adopt`](#post-apiyoutubeadopt)) — and lists
+the node names it had, so Home Assistant moves the entity it made for the old one.
+
 ### `POST /api/sources`
 Create a source. `label` and `kind` are required; the matching config object carries
 partial fields (each has a serde default) and may be **omitted entirely** to accept all
@@ -469,7 +477,7 @@ One source, same `SourceView` shape as above. Unknown `id` → 404.
 
 ### `PUT /api/sources/{id}`
 Update a source. Every field is optional: `label` renames it, and an
-`airplay`/`rtp`/`spotify` object **replaces** that source's config. `kind` is immutable — sending the config
+`airplay`/`rtp`/`spotify`/`youtube` object **replaces** that source's config. `kind` is immutable — sending the config
 object of the wrong kind is rejected. Omitting both config objects is a label-only
 update.
 
@@ -541,6 +549,63 @@ device, which ends a running session.
 
 `last_error` holds why the most recent login failed until the next one succeeds — a
 free account's refusal by Spotify lands here.
+
+### YouTube Music source config (`youtube`)
+
+The `label` is the name the YouTube Music app lists when you tap its cast button. The
+cast target itself, the YouTube login and the diagnostics belong to the YouTube Music
+add-on, which reads the inputs from [`GET /api/youtube`](#get-apiyoutube) and starts,
+renames and stops cast targets while it runs — a new input is in the app's cast list
+within a few seconds. Its `control` is present while that add-on runs it: announced every
+minute, withdrawn when the add-on stops, and gone at most three minutes after an add-on
+that stopped without saying so.
+
+| Field | Meaning |
+|---|---|
+| `max_continuous_play_minutes` | auto-stop: the most it plays without a break before the receiver stops by itself, `0`–`1440` (default `180`, `0` = never; more is `400`, here and on `adopt`). A pause of a few minutes, or somebody choosing what plays, starts the count again |
+
+The node `youtube-in-<id>` is a sink the add-on's player plays into, created when the
+source is and kept across a restart of this daemon; the routing links its **monitor**
+onward, and the input-level meter taps it there. It exists whether or not the add-on
+runs, so an input is always routable — silent while nothing plays.
+
+### `GET /api/youtube`
+What the YouTube Music add-on polls: every YouTube Music input, and where to connect to
+play into this daemon's PipeWire.
+
+```json
+{ "socket": "/share/pipewire-audio-router/pipewire-0",
+  "inputs": [ { "id": "youtube-music", "label": "YouTube Music",
+                "node_name": "youtube-in-youtube-music", "max_continuous_play_minutes": 180,
+                "present": true } ] }
+```
+
+`present`: the input's node is in the graph right now. After this PipeWire restarted, the
+add-on waits for it before reconnecting its players, which WirePlumber would otherwise
+link to some other sink.
+
+`socket` is `null` when this PipeWire serves no socket in `/share` (a run without the
+`/share` mapping): the add-on then runs its cast targets but nothing can be heard.
+
+### `POST /api/youtube/adopt`
+The one-time hand-over from the YouTube Music add-on's former RTP streams: the RTP
+source listening on `rtp_port` becomes a YouTube Music input **in place** — same `id`,
+same `label` — and every routing link and music-group preset that named its old node
+moves to the new one.
+
+```json
+// Request
+{ "rtp_port": 46002, "max_continuous_play_minutes": 180 }
+// Response (200)
+{ "source": { "id": "youtube-music", "kind": "youtube", "node_name": "youtube-in-youtube-music",
+              "previous_node_names": ["rtp-in-youtube-music"], "...": "..." },
+  "previous_node_name": "rtp-in-youtube-music", "moved_links": 2, "moved_presets": 1 }
+```
+
+A repeat for a port already adopted answers the same source with nothing moved, so a
+retry after a timeout is safe. `404` when no RTP source listens on that port and none
+was adopted from it — the add-on then creates a fresh input with `POST /api/sources`.
+`409` when a discovered Bluetooth bridge sends to that port: that source is the bridge's.
 
 ## Source clients (AirPlay senders)
 
@@ -652,17 +717,21 @@ what makes a media card in Home Assistant collapse instead of freezing on the la
 ### `POST /api/now_playing/report`
 ```json
 { "rtp_port": 46000, "title": "Song", "artist": "Artist", "state": "playing" }
+{ "source_id": "youtube-music", "title": "Song", "artist": "Artist", "state": "playing" }
 ```
-The entry point for a **remote** producer — the Pi bridge's reporter. It knows the UDP
-port its `module-rtp-sink` transmits to, and does not need to learn the source ids this
-daemon assigned, so `rtp_port` is resolved against the source store (the same key
-`bt_bridge_discovery` matches an advert to a source by). Metadata fields are flattened
+The entry point for a producer outside this daemon. One sending RTP — the Pi bridge's
+reporter — knows the UDP port its `module-rtp-sink` transmits to, and does not need to
+learn the source ids this daemon assigned, so `rtp_port` is resolved against the source
+store (the same key `bt_bridge_discovery` matches an advert to a source by). A YouTube
+Music input has no RTP port and names its `source_id` instead; a `source_id` that is not
+a YouTube Music input is `400`. Metadata fields are flattened
 alongside it and merge exactly as `PUT` does.
 
 A body with **no metadata fields** means "nothing is playing any more" and clears the
 entry — so a reporter needs no second endpoint for that. `404` when no RTP source is
-configured on that port, which is not worth retrying: the bridge may simply have been set
-up before its source was added here.
+configured on that port (or no source has that `source_id`), which is not worth retrying:
+the bridge may simply have been set up before its source was added here. `400` when the
+body names neither.
 
 ## Source control (a producer that can be driven)
 
@@ -682,15 +751,16 @@ producer refreshes by heartbeat; a daemon restart forgets it until the next beat
 
 ### `POST /api/control/report`
 ```json
-{ "rtp_port": 46002, "url": "http://127.0.0.1:8094", "features": ["pause", "next"], "protocol": 1 }
+{ "source_id": "youtube-music", "url": "http://127.0.0.1:8094", "features": ["pause", "next"], "protocol": 1 }
 ```
-Self-identifying like the now-playing report: `rtp_port` is resolved against the source
-store. `url` must be an absolute `http(s)://` URL reachable from wherever the consumer
+Self-identifying like the now-playing report: a `source_id` names a YouTube Music input,
+an `rtp_port` is resolved against the source store. `url` must be an absolute `http(s)://` URL reachable from wherever the consumer
 runs (≤ 256 characters) — the producer knows its own address, the daemon does not guess
 one; `features` are at most 32 short `snake_case` words, opaque to the daemon.
 `"url": null` (or no `url`) **withdraws** the announcement, which a producer sends on
 shutdown so the consumer marks it unavailable at once. `404` when no RTP source listens
-on that port yet — keep heartbeating — and `400` for a malformed URL or feature list.
+on that port (or no input has that id) yet — keep heartbeating — and `400` for a
+malformed URL or feature list.
 
 ## Sendspin devices
 

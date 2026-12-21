@@ -44,6 +44,11 @@ under `/data`, so it survives restarts.
   hands it their own login, and it plays from their account (Spotify Premium
   required); a second person picking it takes it over. The app's volume slider
   controls the source.
+- **YouTube Music source** — a device the YouTube Music app lists when you tap
+  its cast button. Played by the [YouTube Music add-on](../ytmusic_receiver/README.md),
+  which runs one cast target per such source and plays straight into this
+  add-on's graph through a PipeWire socket shared in `/share`; the name and the
+  auto-stop are configured here, the YouTube login there.
 - **Bluetooth bridge (RTP) source** — receives the RTP stream from the
   [ESP32 Bluetooth bridge firmware](../firmware/bt-bridge/README.md) and
   exposes it as a routable source (`bt-bridge-rtp`). A single source,
@@ -109,6 +114,10 @@ Full endpoint reference (status codes, failure modes):
   - **Spotify Connect source**: librespot, embedded as libraries
     (`sources/spotify.rs`), feeds decoded PCM into a PipeWire source node
     (`spotify-in-<id>`) through the same producer as the AirPlay receiver.
+  - **YouTube Music source**: a lingering null sink `youtube-in-<id>` the
+    daemon creates (`sources/youtube.rs`); the YouTube Music add-on's player
+    plays into it as a client of this PipeWire, and the routing links its
+    monitor onward.
   - **RTP (Bluetooth bridge) source**: a native PipeWire module, same as
     RAOP outputs.
 

@@ -9,7 +9,9 @@ use crate::routing;
 use crate::sources::airplay_clients::AirplayClientStore;
 use crate::sources::rtp::{DEFAULT_RTP_IGNORE_SSRC, DEFAULT_RTP_LATENCY_MSEC, DEFAULT_RTP_PORT, DEFAULT_RTP_RATE, DEFAULT_RTP_SOURCE_ADDR};
 use crate::sources::spotify::SpotifyStatus;
-use crate::sources::{AirplaySourceConfig, RtpSourceConfig, SourceConfig, SourceEntry, SourceKind, SpotifySourceConfig};
+use crate::sources::{
+    AirplaySourceConfig, RtpSourceConfig, SourceConfig, SourceEntry, SourceKind, SpotifySourceConfig, YoutubeSourceConfig,
+};
 use crate::state::{AppState, SharedAirplay, SharedSources, SharedSpotify};
 use crate::store::outputs::SharedOutputs;
 use crate::store::routing::SharedRouting;
@@ -153,6 +155,10 @@ pub fn router(
         // self-identifying shape as the now-playing report: the producer names its RTP
         // port, not an id it would have to learn.
         .route("/api/control/report", post(report_control))
+        // The YouTube Music add-on's side of its inputs (sources/youtube.rs): what to
+        // run, and the one-time hand-over of the stream it used to send over RTP.
+        .route("/api/youtube", get(get_youtube))
+        .route("/api/youtube/adopt", post(adopt_youtube))
         // Multi-source collection CRUD — the sole source-management API.
         .route("/api/sources", get(list_sources).post(create_source))
         .route("/api/sources/{id}", get(get_source).put(update_source).delete(delete_source))
@@ -275,6 +281,7 @@ pub(crate) mod settings;
 pub(crate) mod sources;
 pub(crate) mod sync;
 pub(crate) mod volume;
+pub(crate) mod youtube;
 
 // Each submodule owns one resource's handlers and DTOs, re-exported here so the
 // route table above and the handlers themselves address each other by bare name.
@@ -301,6 +308,7 @@ pub(crate) use settings::*;
 pub(crate) use sources::*;
 pub(crate) use sync::*;
 pub(crate) use volume::*;
+pub(crate) use youtube::*;
 
 #[cfg(test)]
 mod tests;

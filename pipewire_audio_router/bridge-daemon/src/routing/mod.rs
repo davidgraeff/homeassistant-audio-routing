@@ -27,7 +27,11 @@
 //!   prefix is what keeps a sink's own monitor tap from being
 //!   misclassified as a routable source. Real sources observed so far
 //!   (the native AirPlay input `airplay-in`, ad-hoc test nodes) all expose
-//!   plain `output_*`/`capture_*` ports, never `monitor_*`.
+//!   plain `output_*`/`capture_*` ports, never `monitor_*`. The one exception is
+//!   a YouTube Music input (sources/youtube.rs): a sink the YouTube Music add-on
+//!   plays into, whose *monitor* is the source side — so it counts, and is
+//!   linked, by its monitor ports. The add-on's player streams themselves
+//!   (`youtube-play-*`) are not sources: they come and go with the player.
 //!
 //! **Channel pairing**: linking a source to an output pairs ports by their
 //! name's final `_`-separated suffix (`output_FL` ~ `send_FL` ~
@@ -366,9 +370,12 @@ fn build_matrix(
         if is_output_node(&node.node_name) {
             let e = present_outputs.entry(node.node_name.clone()).or_insert(node.node_id);
             *e = (*e).max(node.node_id);
-        } else {
-            let has_real_source_port =
-                reg.ports.values().any(|p| p.node_id == node.node_id && p.direction == "out" && !p.port_name.starts_with("monitor_"));
+        } else if !crate::sources::youtube::is_player_node(&node.node_name) {
+            let monitor = links_from_monitor(&node.node_name);
+            let has_real_source_port = reg
+                .ports
+                .values()
+                .any(|p| p.node_id == node.node_id && p.direction == "out" && p.port_name.starts_with("monitor_") == monitor);
             if has_real_source_port {
                 let e = present_sources.entry(node.node_name.clone()).or_insert(node.node_id);
                 *e = (*e).max(node.node_id);
@@ -573,11 +580,16 @@ pub(crate) async fn build_snapshot(state: &AppState) -> RoutingMatrix {
         for entry in sources.list() {
             let node_name = entry.node_name();
             let ms = match &entry.config {
-                SourceConfig::Airplay(c) => c.latency_msec,
-                SourceConfig::Rtp(c) => c.latency_msec,
-                SourceConfig::Spotify(c) => c.latency_msec,
+                SourceConfig::Airplay(c) => Some(c.latency_msec),
+                SourceConfig::Rtp(c) => Some(c.latency_msec),
+                SourceConfig::Spotify(c) => Some(c.latency_msec),
+                // The player's own output buffer is the whole of it, and the router
+                // configures none of it — no figure, the same rule as elsewhere.
+                SourceConfig::Youtube(_) => None,
             };
-            source_latencies.insert(node_name.clone(), ms);
+            if let Some(ms) = ms {
+                source_latencies.insert(node_name.clone(), ms);
+            }
             source_labels.insert(node_name, entry.label.clone());
         }
         let lat = LatencyConfig {
@@ -628,7 +640,14 @@ pub(crate) fn present_source_meters(matrix: &RoutingMatrix) -> Vec<(String, u32)
 /// (resolved to PipeWire object ids) ready for a `CreateLinks` command. Empty
 /// if either node doesn't exist or no channel suffixes match on both sides.
 fn matched_port_specs(state: &SharedState, source_node_id: u32, output_node_id: u32) -> Vec<LinkSpec> {
-    matched_port_specs_impl(state, source_node_id, output_node_id, false)
+    let monitor = { state.lock_recover().nodes.get(&source_node_id).is_some_and(|n| links_from_monitor(&n.node_name)) };
+    matched_port_specs_impl(state, source_node_id, output_node_id, monitor)
+}
+
+/// Whether a source node is linked from its `monitor_*` ports rather than its plain
+/// output ports: a YouTube Music input, which is a sink the add-on plays into.
+pub(crate) fn links_from_monitor(source_node_name: &str) -> bool {
+    crate::sources::youtube::is_input_node(source_node_name)
 }
 
 /// `want_monitor` selects which of the source node's output ports to match:

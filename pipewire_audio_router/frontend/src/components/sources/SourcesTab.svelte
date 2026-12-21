@@ -13,6 +13,7 @@
     SourceKind,
     SourceView,
     SpotifySourceCfg,
+    YoutubeSourceCfg,
   } from '../../lib/types';
   import { clientLabel, formatWhen, kindLabel, pct, spotifyListener } from '../../lib/sources/labels';
   import { deriveRtpMode, RTP_MODES, type RtpMode, rtpModeToParams } from '../../lib/sources/rtp-mode';
@@ -105,8 +106,10 @@
   // A Spotify device's listener lives on the source itself rather than in a client
   // list, so the poll re-reads the list — quietly, without the loading state — but
   // only while there is a Spotify source to keep current.
+  // A YouTube input's "running" badge is the add-on's control announcement on the
+  // source, so the same quiet re-read keeps it current.
   async function refreshSpotifyStatus() {
-    if (!sources.some((s) => s.kind === 'spotify')) return;
+    if (!sources.some((s) => s.kind === 'spotify' || s.kind === 'youtube')) return;
     try {
       const res = await api.listSources();
       sources = res.sources;
@@ -181,6 +184,8 @@
   let spBitrate = $state(320);
   let spInitialVolume = $state(50);
   let spNormalisation = $state(false);
+  // YouTube Music fields
+  let ytMaxMinutes = $state(180);
 
   function resetAirplayFields(cfg?: AirplaySourceCfg | null) {
     apLatency = cfg?.latency_msec ?? 150;
@@ -206,12 +211,17 @@
     spNormalisation = cfg?.normalisation ?? false;
   }
 
+  function resetYoutubeFields(cfg?: YoutubeSourceCfg | null) {
+    ytMaxMinutes = cfg?.max_continuous_play_minutes ?? 180;
+  }
+
   function openAdd(kind: SourceKind) {
     form = { type: 'add', kind };
     formLabel = '';
     rtpMenuOpen = false;
     if (kind === 'airplay') resetAirplayFields();
     else if (kind === 'spotify') resetSpotifyFields();
+    else if (kind === 'youtube') resetYoutubeFields();
     else resetRtpFields();
   }
   function openEdit(s: SourceView) {
@@ -220,6 +230,7 @@
     rtpMenuOpen = false;
     if (s.kind === 'airplay') resetAirplayFields(s.airplay);
     else if (s.kind === 'spotify') resetSpotifyFields(s.spotify);
+    else if (s.kind === 'youtube') resetYoutubeFields(s.youtube);
     else resetRtpFields(s.rtp);
   }
   function closeForm() {
@@ -267,6 +278,9 @@
   function configBody(kind: SourceKind) {
     if (kind === 'airplay') return { airplay: airplayBody() };
     if (kind === 'spotify') return { spotify: spotifyBody() };
+    // An emptied field is "the default", which the daemon fills in when the field is absent.
+    if (kind === 'youtube')
+      return { youtube: Number.isFinite(ytMaxMinutes) ? { max_continuous_play_minutes: Math.round(ytMaxMinutes) } : {} };
     return { rtp: rtpBody() };
   }
 
@@ -400,10 +414,11 @@
     </div>
   </div>
   <p class="card-sub">
-    The audio this router can receive and route onward. Add as many as you like of three kinds:
+    The audio this router can receive and route onward. Add as many as you like of four kinds:
     an <strong>AirPlay-receive</strong> endpoint (a target phones and PCs cast into), a
     <strong>Spotify Connect</strong> device (anyone on the network plays to it from their own Spotify
-    app and account), or an <strong>RTP-receive</strong> endpoint (an ESP32 / Raspberry Pi Bluetooth bridge, or any PipeWire
+    app and account), a <strong>YouTube Music</strong> cast target (played by the YouTube Music
+    add-on), or an <strong>RTP-receive</strong> endpoint (an ESP32 / Raspberry Pi Bluetooth bridge, or any PipeWire
     machine running <code>module-rtp-sink</code>). Each source is independently routable in the matrix.
   </p>
   <p class="card-sub" style="margin-bottom:0">
@@ -500,6 +515,28 @@
   </p>
 {/snippet}
 
+<!-- YouTube Music field group (references the yt* form state). The cast target
+     itself, its YouTube login and its diagnostics live in the YouTube Music add-on. -->
+{#snippet youtubeFields(idp: string)}
+  <div class="row fields">
+    <div class="field grow">
+      <label for="{idp}-label">Name</label>
+      <input id="{idp}-label" type="text" bind:value={formLabel} placeholder="Küche" />
+      <span class="hint">The name the YouTube Music app lists when you tap the cast button.</span>
+    </div>
+    <div class="field narrow">
+      <label for="{idp}-yt-stop">Auto-stop (min)</label>
+      <input id="{idp}-yt-stop" type="number" min="0" max="1440" step="15" bind:value={ytMaxMinutes} placeholder="180" />
+      <span class="hint">The most it plays without a break before it stops by itself. 0 = never.</span>
+    </div>
+  </div>
+  <p class="hint" style="margin:0">
+    Played by the YouTube Music add-on, which must be installed and running; its page (Settings → Add-ons)
+    has the YouTube login and the diagnostics. A new input shows up in the app's cast list within a few
+    seconds.
+  </p>
+{/snippet}
+
 <!-- RTP field group (references the rtp* form state). -->
 {#snippet rtpFields(idp: string)}
   <div class="row fields">
@@ -575,7 +612,7 @@
 {:else}
   {#if sources.length === 0 && !(form && form.type === 'add')}
     <div class="card">
-      <p class="empty" style="padding:0">No input sources yet. Add an AirPlay, Spotify or RTP receiver below.</p>
+      <p class="empty" style="padding:0">No input sources yet. Add an AirPlay, Spotify, YouTube Music or RTP receiver below.</p>
     </div>
   {/if}
 
@@ -603,6 +640,15 @@
             {/if}
             {#if s.kind === 'spotify' && s.spotify_status?.last_error}
               <span class="badge off" title={s.spotify_status.last_error}>login failed</span>
+            {/if}
+            {#if s.kind === 'youtube'}
+              {#if s.control}
+                <span class="badge on" title="The YouTube Music add-on runs this cast target">cast target ready</span>
+              {:else}
+                <span class="badge off" title="The YouTube Music add-on is not running this input (not installed, stopped, or still starting)">
+                  add-on not running
+                </span>
+              {/if}
             {/if}
             {#if s.kind === 'airplay' && connectedCount(s.id)}
               <span class="badge on" title="Senders streaming into this receiver right now">
@@ -637,6 +683,8 @@
             {@render airplayFields('edit')}
           {:else if s.kind === 'spotify'}
             {@render spotifyFields('edit')}
+          {:else if s.kind === 'youtube'}
+            {@render youtubeFields('edit')}
           {:else}
             {@render rtpFields('edit')}
           {/if}
@@ -749,6 +797,8 @@
           {@render airplayFields('add')}
         {:else if form.kind === 'spotify'}
           {@render spotifyFields('add')}
+        {:else if form.kind === 'youtube'}
+          {@render youtubeFields('add')}
         {:else}
           {@render rtpFields('add')}
         {/if}
@@ -764,6 +814,7 @@
       <span class="add-label">Add source:</span>
       <button class="ghost" type="button" onclick={() => openAdd('airplay')} disabled={busy}>+ AirPlay receiver</button>
       <button class="ghost" type="button" onclick={() => openAdd('spotify')} disabled={busy}>+ Spotify Connect</button>
+      <button class="ghost" type="button" onclick={() => openAdd('youtube')} disabled={busy}>+ YouTube Music</button>
       <button class="ghost" type="button" onclick={() => openAdd('rtp')} disabled={busy}>+ RTP receiver</button>
     </div>
   {/if}

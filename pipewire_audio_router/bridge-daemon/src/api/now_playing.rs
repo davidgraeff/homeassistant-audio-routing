@@ -93,13 +93,7 @@ pub(crate) async fn report_now_playing(
     State(state): State<AppState>,
     Json(req): Json<NowPlayingReportRequest>,
 ) -> Result<Json<OpOk>, SourceError> {
-    let node_name = {
-        let sources = state.sources.lock_recover();
-        sources.list().iter().find(|e| matches!(&e.config, SourceConfig::Rtp(r) if r.port == req.rtp_port)).map(|e| e.node_name())
-    };
-    let Some(node_name) = node_name else {
-        return Err(source_err(StatusCode::NOT_FOUND, format!("no RTP source is configured on port {}", req.rtp_port)));
-    };
+    let node_name = reporting_node(&state, req.source_id.as_deref(), req.rtp_port)?;
     let reporter = state.now_playing.reporter(node_name.clone());
     // An empty body is how a reporter says "nothing is playing any more" without
     // needing a second endpoint — its BlueZ player object simply went away.
@@ -118,9 +112,13 @@ pub(crate) struct NowPlayingListResponse {
 
 #[derive(Deserialize)]
 pub(crate) struct NowPlayingReportRequest {
-    /// The UDP port this reporter's `module-rtp-sink` transmits to — the key that
-    /// identifies which of our sources it is feeding.
-    pub(crate) rtp_port: u16,
+    /// A YouTube Music input's id — the key such a reporter identifies itself by…
+    #[serde(default)]
+    pub(crate) source_id: Option<String>,
+    /// …or the UDP port this reporter's `module-rtp-sink` transmits to, the key that
+    /// identifies which RTP source it is feeding.
+    #[serde(default)]
+    pub(crate) rtp_port: Option<u16>,
     /// The metadata itself, flattened, so the body reads as one object rather than
     /// a wrapper: `{"rtp_port": 46000, "title": "…", "artist": "…"}`.
     #[serde(flatten)]

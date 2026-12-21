@@ -1399,7 +1399,7 @@ export interface AirplayClient {
 // The daemon holds a keyed collection; the UI adds/edits/removes entries via
 // the /api/sources CRUD endpoints (docs/multi-source-inputs-plan.md).
 
-export type SourceKind = 'airplay' | 'rtp' | 'spotify';
+export type SourceKind = 'airplay' | 'rtp' | 'spotify' | 'youtube';
 
 /** AirPlay-receive per-instance config. `port` is the RTSP port, allocated by
  *  the daemon on add (0 = allocate on next load) and stable across restarts. */
@@ -1430,6 +1430,22 @@ export interface SpotifySourceCfg {
   initial_volume: number;
   /** Spotify's loudness normalisation. */
   normalisation: boolean;
+}
+
+/** A YouTube Music cast target. Played by the YouTube Music add-on, which reads
+ *  these from `GET /api/youtube` and shows each in the YouTube Music app under
+ *  the source's label; only what belongs to the router's user is configured here. */
+export interface YoutubeSourceCfg {
+  /** Auto-stop: the most this input plays without a break, minutes (0 = never). */
+  max_continuous_play_minutes: number;
+}
+
+/** Where a source's producer accepts transport commands (`sources/control.rs`).
+ *  For a YouTube input, present exactly while the YouTube Music add-on runs it. */
+export interface SourceControl {
+  url: string;
+  features: string[];
+  protocol: number;
 }
 
 /** Who is playing on a running Spotify device (runtime only). */
@@ -1490,6 +1506,11 @@ export interface SourceView {
   airplay?: AirplaySourceCfg | null;
   rtp?: RtpSourceCfg | null;
   spotify?: SpotifySourceCfg | null;
+  youtube?: YoutubeSourceCfg | null;
+  /** The producer's control surface, when it announced one (a running YouTube input). */
+  control?: SourceControl | null;
+  /** Node names before the source changed kind (an adopted RTP stream). */
+  previous_node_names?: string[];
   /** Null unless this is a Spotify source whose device is running. */
   spotify_status?: SpotifyStatus | null;
   /** The discovered bridge feeding this RTP source, when exactly one advertises

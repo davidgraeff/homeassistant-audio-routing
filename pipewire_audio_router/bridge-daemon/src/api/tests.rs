@@ -57,7 +57,7 @@ fn a_report_body_is_the_port_plus_flattened_metadata() {
     let req: NowPlayingReportRequest =
         serde_json::from_str(r#"{"rtp_port":46000,"title":"Song","artist":"Artist","state":"playing","position_ms":1234}"#)
             .expect("parses");
-    assert_eq!(req.rtp_port, 46000);
+    assert_eq!(req.rtp_port, Some(46000));
     assert_eq!(req.metadata.title.as_deref(), Some("Song"));
     assert_eq!(req.metadata.artist.as_deref(), Some("Artist"));
     assert_eq!(req.metadata.state, Some(crate::sources::now_playing::PlaybackState::Playing));
@@ -106,6 +106,8 @@ fn airplay_entry() -> SourceEntry {
         id: "kitchen-airplay".to_string(),
         label: "Kitchen AirPlay".to_string(),
         config: SourceConfig::Airplay(AirplaySourceConfig { latency_msec: 100, auth_setup: false, prevent_takeover: true, port: 5000 }),
+        previous_node_names: Vec::new(),
+        adopted_rtp_port: None,
     }
 }
 
@@ -120,6 +122,8 @@ fn rtp_entry() -> SourceEntry {
             ignore_ssrc: true,
             rate: 48000,
         }),
+        previous_node_names: Vec::new(),
+        adopted_rtp_port: None,
     }
 }
 
@@ -129,6 +133,8 @@ fn source_view_spotify_shape() {
         id: "wohnzimmer".to_string(),
         label: "Wohnzimmer".to_string(),
         config: SourceConfig::Spotify(SpotifySourceConfig::default()),
+        previous_node_names: Vec::new(),
+        adopted_rtp_port: None,
     };
     let view = source_view(&entry, true, &[]);
     assert_eq!(view.kind, SourceKind::Spotify);
@@ -364,7 +370,7 @@ fn a_per_output_write_refuses_by_kind_and_says_which() {
 fn a_control_report_is_a_port_plus_an_optional_url() {
     let req: ControlReportRequest =
         serde_json::from_str(r#"{"rtp_port":46002,"url":"http://127.0.0.1:8096","features":["pause","next"]}"#).expect("parses");
-    assert_eq!(req.rtp_port, 46002);
+    assert_eq!(req.rtp_port, Some(46002));
     assert_eq!(req.url.as_deref(), Some("http://127.0.0.1:8096"));
     assert_eq!(req.features, vec!["pause".to_string(), "next".to_string()]);
     assert_eq!(req.protocol, 1);
@@ -383,4 +389,48 @@ fn the_control_report_route_builds_beside_now_playing() {
         .route("/api/now_playing/{node_name}", get(|| async { "one" }))
         .route("/api/control/report", post(|| async { "announced" }));
     drop(app);
+}
+
+#[test]
+fn source_view_youtube_shape() {
+    let entry = SourceEntry {
+        id: "youtube-music".to_string(),
+        label: "YouTube Music".to_string(),
+        config: SourceConfig::Youtube(YoutubeSourceConfig::default()),
+        previous_node_names: vec!["rtp-in-youtube-music".to_string()],
+        adopted_rtp_port: Some(46002),
+    };
+    let json = serde_json::to_value(source_view(&entry, false, &[])).unwrap();
+    assert_eq!(json["kind"], "youtube");
+    assert_eq!(json["node_name"], "youtube-in-youtube-music");
+    assert_eq!(json["youtube"]["max_continuous_play_minutes"], 180);
+    assert_eq!(json["previous_node_names"][0], "rtp-in-youtube-music");
+    assert_eq!(json["spotify"], serde_json::Value::Null);
+    // A source that never changed kind carries no previous names at all.
+    let json = serde_json::to_value(source_view(&rtp_entry(), true, &[])).unwrap();
+    assert!(json.get("previous_node_names").is_none());
+    assert_eq!(json["youtube"], serde_json::Value::Null);
+}
+
+#[test]
+fn reports_name_a_youtube_input_by_its_source_id_or_a_stream_by_its_port() {
+    let np: NowPlayingReportRequest = serde_json::from_str(r#"{"source_id":"youtube-music","title":"Song"}"#).expect("parses");
+    assert_eq!(np.source_id.as_deref(), Some("youtube-music"));
+    assert_eq!(np.rtp_port, None);
+    let np: NowPlayingReportRequest = serde_json::from_str(r#"{"rtp_port":46000}"#).expect("parses");
+    assert_eq!((np.source_id, np.rtp_port), (None, Some(46000)));
+    let c: ControlReportRequest =
+        serde_json::from_str(r#"{"source_id":"kitchen","url":"http://127.0.0.1:8131","features":["pause"]}"#).expect("parses");
+    assert_eq!(c.source_id.as_deref(), Some("kitchen"));
+    assert_eq!(c.rtp_port, None);
+}
+
+#[test]
+fn a_youtube_source_is_created_with_its_own_config_object() {
+    let req: CreateSourceRequest =
+        serde_json::from_str(r#"{"label":"Küche","kind":"youtube","youtube":{"max_continuous_play_minutes":45}}"#).expect("parses");
+    assert_eq!(req.kind, SourceKind::Youtube);
+    assert_eq!(req.youtube, Some(YoutubeSourceConfig { max_continuous_play_minutes: 45 }));
+    let req: CreateSourceRequest = serde_json::from_str(r#"{"label":"Bad","kind":"youtube"}"#).expect("parses");
+    assert_eq!(req.youtube, None); // the handler fills in the default
 }

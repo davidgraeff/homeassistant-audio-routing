@@ -20,7 +20,9 @@
 //! three knobs) and *exactly one* Bluetooth-bridge RTP source. It is now a
 //! **keyed collection** of sources of three kinds (AirPlay, Spotify, RTP), so the
 //! user can add/remove more than one of each type at runtime, each independently
-//! routable. Mirrors store/outputs.rs: no `options.json` seeding — starts empty
+//! routable. A fourth kind, YouTube Music, is configured here but played by the
+//! YouTube Music add-on: the router only owns its node ([`youtube`]). Mirrors
+//! store/outputs.rs: no `options.json` seeding — starts empty
 //! on a fresh install, then the `/data` file is authoritative and everything is
 //! managed live via the API (api/sources.rs).
 //!
@@ -34,7 +36,9 @@
 //!     "port": 46000, "latency_msec": 200, "source_addr": "0.0.0.0",
 //!     "ignore_ssrc": true, "rate": 48000 },
 //!   { "id": "wohnzimmer", "label": "Wohnzimmer", "kind": "spotify",
-//!     "latency_msec": 250, "bitrate": 320, "initial_volume": 50, "normalisation": false }
+//!     "latency_msec": 250, "bitrate": 320, "initial_volume": 50, "normalisation": false },
+//!   { "id": "youtube-music", "label": "YouTube Music", "kind": "youtube",
+//!     "max_continuous_play_minutes": 180, "previous_node_names": ["rtp-in-youtube-music"] }
 //! ] }
 //! ```
 //!
@@ -59,6 +63,7 @@ pub(crate) mod now_playing;
 pub(crate) mod pcm_producer;
 pub(crate) mod rtp;
 pub(crate) mod spotify;
+pub(crate) mod youtube;
 
 use crate::sources::airplay::DEFAULT_AIRPLAY_LATENCY_MSEC;
 use crate::sources::rtp::{DEFAULT_RTP_IGNORE_SSRC, DEFAULT_RTP_LATENCY_MSEC, DEFAULT_RTP_PORT, DEFAULT_RTP_RATE, DEFAULT_RTP_SOURCE_ADDR};
@@ -71,13 +76,14 @@ use std::path::{Path, PathBuf};
 pub type SourceId = String;
 
 /// The kinds of input source. Serialized `snake_case` (`"airplay"`/`"rtp"`/
-/// `"spotify"`) — it is the `kind` discriminator tag on the wire.
+/// `"spotify"`/`"youtube"`) — it is the `kind` discriminator tag on the wire.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
     Airplay,
     Rtp,
     Spotify,
+    Youtube,
 }
 
 /// AirPlay-receive source config: the four `airplay_*` knobs of one source, in one
@@ -181,6 +187,30 @@ impl Default for SpotifySourceConfig {
     }
 }
 
+/// A YouTube Music cast target. The YouTube Music add-on runs it: it reads the
+/// list of these (`GET /api/youtube`), shows each in the YouTube Music app's cast
+/// list under the source's label, and plays into the source's node
+/// ([`youtube::node_name`]). What is configured here is what belongs to the
+/// router's user rather than to that add-on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YoutubeSourceConfig {
+    /// Auto-stop: the most this input plays without a break, in minutes, before
+    /// the receiver stops by itself (`0` = never). A pause of a few minutes, or
+    /// somebody choosing what plays, starts the count again.
+    #[serde(default = "default_youtube_max_minutes")]
+    pub max_continuous_play_minutes: u32,
+}
+
+impl Default for YoutubeSourceConfig {
+    fn default() -> Self {
+        Self { max_continuous_play_minutes: youtube::DEFAULT_MAX_CONTINUOUS_PLAY_MINUTES }
+    }
+}
+
+fn default_youtube_max_minutes() -> u32 {
+    youtube::DEFAULT_MAX_CONTINUOUS_PLAY_MINUTES
+}
+
 fn default_spotify_latency_msec() -> u32 {
     DEFAULT_SPOTIFY_LATENCY_MSEC
 }
@@ -229,6 +259,7 @@ pub enum SourceConfig {
     Airplay(AirplaySourceConfig),
     Rtp(RtpSourceConfig),
     Spotify(SpotifySourceConfig),
+    Youtube(YoutubeSourceConfig),
 }
 
 impl SourceConfig {
@@ -238,6 +269,7 @@ impl SourceConfig {
             SourceConfig::Airplay(_) => SourceKind::Airplay,
             SourceConfig::Rtp(_) => SourceKind::Rtp,
             SourceConfig::Spotify(_) => SourceKind::Spotify,
+            SourceConfig::Youtube(_) => SourceKind::Youtube,
         }
     }
 }
@@ -251,6 +283,18 @@ pub struct SourceEntry {
     pub label: String,
     #[serde(flatten)]
     pub config: SourceConfig,
+    /// Node names this source was known by before it changed kind
+    /// ([`SourcesStore::convert`]) — the YouTube Music stream that used to arrive
+    /// as an RTP source. Kept so Home Assistant can move the entity it made for
+    /// the old node over to the new one instead of leaving an orphan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_node_names: Vec<String>,
+    /// The RTP port of the stream this source took over (`POST /api/youtube/adopt`),
+    /// so a repeated hand-over — the add-on retrying after a timeout — finds the
+    /// source it already made instead of creating a second one. Outside `config`
+    /// because the web UI's edit form rewrites that whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_rtp_port: Option<u16>,
 }
 
 impl SourceEntry {
@@ -288,6 +332,7 @@ pub fn source_node_name(kind: SourceKind, id: &str) -> String {
         SourceKind::Airplay => format!("airplay-in-{id}"),
         SourceKind::Rtp => format!("rtp-in-{id}"),
         SourceKind::Spotify => format!("spotify-in-{id}"),
+        SourceKind::Youtube => youtube::node_name(id),
     }
 }
 
@@ -355,6 +400,17 @@ fn validate_spotify(cfg: &SpotifySourceConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_youtube(cfg: &YoutubeSourceConfig) -> anyhow::Result<()> {
+    if cfg.max_continuous_play_minutes > youtube::MAX_CONTINUOUS_PLAY_MINUTES {
+        anyhow::bail!(
+            "auto-stop must be 0 (never) to {} minutes (got {})",
+            youtube::MAX_CONTINUOUS_PLAY_MINUTES,
+            cfg.max_continuous_play_minutes
+        );
+    }
+    Ok(())
+}
+
 /// Empty/whitespace AirPlay name means "disabled" everywhere — normalize to
 /// `None` so the rest of the code only deals with `Some(real name)`.
 fn normalize_name(name: Option<String>) -> Option<String> {
@@ -376,14 +432,24 @@ impl SourcesStore {
         // Try the NEW shape first. The `sources` field is required (no serde
         // default), so a legacy file — which has no `sources` key — fails here
         // and falls through to the migration path below.
-        if let Ok(config) = serde_json::from_str::<SourcesConfig>(&raw) {
-            let mut store = Self { path: path.to_path_buf(), config };
-            // Fill in any ports left at 0 (`allocate on next load`); only touch
-            // the file if something actually changed.
-            if store.allocate_airplay_ports() {
-                store.persist()?;
+        match serde_json::from_str::<SourcesConfig>(&raw) {
+            Ok(config) => {
+                let mut store = Self { path: path.to_path_buf(), config };
+                // Fill in any ports left at 0 (`allocate on next load`); only touch
+                // the file if something actually changed.
+                if store.allocate_airplay_ports() {
+                    store.persist()?;
+                }
+                return Ok(store);
             }
-            return Ok(store);
+            // A `sources` list this build cannot read — a kind it does not know (a
+            // newer daemon's file after a rollback), a mistyped field — is NOT a legacy
+            // file: every legacy field has a default, so falling through would parse it
+            // as an empty legacy config and the rewrite below would erase every source.
+            Err(e) if serde_json::from_str::<serde_json::Value>(&raw).is_ok_and(|v| v.get("sources").is_some()) => {
+                anyhow::bail!("cannot read sources store {} ({e}); leaving it untouched", path.display());
+            }
+            Err(_) => {}
         }
 
         // LEGACY shape → convert to one entry per configured singular source,
@@ -402,6 +468,8 @@ impl SourcesStore {
                     prevent_takeover: legacy.airplay_prevent_takeover,
                     port: 0, // allocated just below
                 }),
+                previous_node_names: Vec::new(),
+                adopted_rtp_port: None,
             });
         }
         if let Some(rtp) = legacy.rtp_source {
@@ -409,6 +477,8 @@ impl SourcesStore {
                 id: LEGACY_RTP_ID.to_string(),
                 label: "Bluetooth Bridge".to_string(),
                 config: SourceConfig::Rtp(rtp),
+                previous_node_names: Vec::new(),
+                adopted_rtp_port: None,
             });
         }
 
@@ -447,8 +517,9 @@ impl SourcesStore {
                 }
             }
             SourceConfig::Spotify(sp) => validate_spotify(sp)?,
+            SourceConfig::Youtube(yt) => validate_youtube(yt)?,
         }
-        let entry = SourceEntry { id, label, config };
+        let entry = SourceEntry { id, label, config, previous_node_names: Vec::new(), adopted_rtp_port: None };
         self.config.sources.push(entry.clone());
         self.persist()?;
         Ok(entry)
@@ -472,6 +543,7 @@ impl SourcesStore {
                 }
                 SourceConfig::Airplay(_) => {}
                 SourceConfig::Spotify(sp) => validate_spotify(sp)?,
+                SourceConfig::Youtube(yt) => validate_youtube(yt)?,
             }
         }
 
@@ -490,6 +562,50 @@ impl SourcesStore {
         let entry = self.config.sources[idx].clone();
         self.persist()?;
         Ok(entry)
+    }
+
+    /// Give a source a new kind in place, keeping its id and label — how the
+    /// YouTube Music stream that arrived as an RTP source becomes a YouTube source
+    /// (`POST /api/youtube/adopt`). The id staying the same keeps the change
+    /// small; the node name still changes with the kind, so the old one is
+    /// remembered in [`SourceEntry::previous_node_names`] and returned, for the
+    /// caller to move the routing and group references over to the new one.
+    pub fn convert(&mut self, id: &str, config: SourceConfig) -> anyhow::Result<(SourceEntry, String)> {
+        let idx = self.config.sources.iter().position(|e| e.id == id).ok_or_else(|| anyhow::anyhow!("no source with id '{id}'"))?;
+        match &config {
+            SourceConfig::Youtube(yt) => validate_youtube(yt)?,
+            SourceConfig::Spotify(sp) => validate_spotify(sp)?,
+            SourceConfig::Rtp(_) | SourceConfig::Airplay(_) => {
+                anyhow::bail!("only a conversion to a YouTube or Spotify source is supported")
+            }
+        }
+        let before = self.config.sources[idx].clone();
+        let old_node = before.node_name();
+        let entry = &mut self.config.sources[idx];
+        if let SourceConfig::Rtp(r) = &before.config {
+            entry.adopted_rtp_port = Some(r.port);
+        }
+        entry.config = config;
+        if entry.node_name() != old_node && !entry.previous_node_names.contains(&old_node) {
+            entry.previous_node_names.push(old_node.clone());
+        }
+        let entry = entry.clone();
+        if let Err(e) = self.persist() {
+            // Not converted after all: memory must not say otherwise.
+            self.config.sources[idx] = before;
+            return Err(e);
+        }
+        Ok((entry, old_node))
+    }
+
+    /// The source that took over the RTP stream on `port`, if one did.
+    pub fn adopted_from_port(&self, port: u16) -> Option<SourceEntry> {
+        self.config.sources.iter().find(|e| e.adopted_rtp_port == Some(port)).cloned()
+    }
+
+    /// The source whose RTP receiver listens on `port`, if any.
+    pub fn rtp_source_on_port(&self, port: u16) -> Option<SourceEntry> {
+        self.rtp_port_owner(port, None).and_then(|id| self.get(&id))
     }
 
     /// Remove a source by id. Returns whether an entry was actually removed.
@@ -788,6 +904,59 @@ mod tests {
         assert_eq!(source_node_name(SourceKind::Airplay, "kitchen"), "airplay-in-kitchen");
         assert_eq!(source_node_name(SourceKind::Rtp, "garage"), "rtp-in-garage");
         assert_eq!(source_node_name(SourceKind::Spotify, "wohnzimmer"), "spotify-in-wohnzimmer");
+    }
+
+    #[test]
+    fn a_youtube_source_round_trips_and_its_auto_stop_is_validated() {
+        let path = temp_path("youtube");
+        let _ = std::fs::remove_file(&path);
+        let mut store = SourcesStore::load(&path).unwrap();
+        let yt = store.add("Kitchen".to_string(), SourceConfig::Youtube(YoutubeSourceConfig::default())).unwrap();
+        assert_eq!(yt.id, "kitchen");
+        assert_eq!(yt.node_name(), "youtube-in-kitchen");
+        let reloaded = SourcesStore::load(&path).unwrap();
+        assert_eq!(
+            reloaded.get("kitchen").unwrap().config,
+            SourceConfig::Youtube(YoutubeSourceConfig { max_continuous_play_minutes: 180 })
+        );
+        let too_long = YoutubeSourceConfig { max_continuous_play_minutes: 24 * 60 + 1 };
+        assert!(store.add("Bad".to_string(), SourceConfig::Youtube(too_long.clone())).is_err());
+        assert!(store.update("kitchen", None, Some(SourceConfig::Youtube(too_long))).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn converting_the_rtp_stream_keeps_its_id_and_remembers_the_old_node() {
+        let path = temp_path("convert");
+        let _ = std::fs::remove_file(&path);
+        let mut store = SourcesStore::load(&path).unwrap();
+        store.add("YouTube Music".to_string(), SourceConfig::Rtp(sample_rtp(46002))).unwrap();
+        assert_eq!(store.rtp_source_on_port(46002).unwrap().id, "youtube-music");
+        let (entry, old) =
+            store.convert("youtube-music", SourceConfig::Youtube(YoutubeSourceConfig { max_continuous_play_minutes: 90 })).unwrap();
+        assert_eq!(old, "rtp-in-youtube-music");
+        assert_eq!(entry.node_name(), "youtube-in-youtube-music");
+        assert_eq!(entry.previous_node_names, vec!["rtp-in-youtube-music".to_string()]);
+        assert!(store.rtp_source_on_port(46002).is_none());
+        assert_eq!(store.adopted_from_port(46002).unwrap().id, "youtube-music");
+        // Persisted, and a second conversion does not record the node twice.
+        let mut reloaded = SourcesStore::load(&path).unwrap();
+        assert_eq!(reloaded.get("youtube-music").unwrap().previous_node_names.len(), 1);
+        reloaded.convert("youtube-music", SourceConfig::Youtube(YoutubeSourceConfig::default())).unwrap();
+        assert_eq!(reloaded.get("youtube-music").unwrap().previous_node_names.len(), 1);
+        assert!(reloaded.convert("youtube-music", SourceConfig::Rtp(sample_rtp(46003))).is_err());
+        assert!(reloaded.convert("missing", SourceConfig::Youtube(YoutubeSourceConfig::default())).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_sources_file_this_build_cannot_read_is_refused_and_left_alone() {
+        let path = temp_path("unknown-kind");
+        let raw = r#"{"sources":[{"id":"x","label":"X","kind":"from-the-future"}]}"#;
+        std::fs::write(&path, raw).unwrap();
+        assert!(SourcesStore::load(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

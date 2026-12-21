@@ -38,6 +38,7 @@ import type {
   SourcesResponse,
   SourceView,
   SpotifySourceCfg,
+  YoutubeSourceCfg,
   StatusInfo,
   SyncSettingsInfo,
 } from './types';
@@ -452,6 +453,7 @@ export const api = {
     airplay?: Partial<AirplaySourceCfg>;
     rtp?: Partial<RtpSourceCfg>;
     spotify?: Partial<SpotifySourceCfg>;
+    youtube?: Partial<YoutubeSourceCfg>;
   }) => request<SourceView>('POST', 'api/sources', body),
   updateSource: (
     id: string,
@@ -460,6 +462,7 @@ export const api = {
       airplay?: Partial<AirplaySourceCfg>;
       rtp?: Partial<RtpSourceCfg>;
       spotify?: Partial<SpotifySourceCfg>;
+      youtube?: Partial<YoutubeSourceCfg>;
     },
   ) => request<SourceView>('PUT', `api/sources/${enc(id)}`, body),
   deleteSource: (id: string) =>

@@ -93,6 +93,21 @@ impl RoutingStore {
 
     /// Output node names that appear in at least one intent link — used to
     /// surface "offline but configured" outputs the graph doesn't (yet) have.
+    /// Point every link of source `from` at source `to` instead (a source whose
+    /// node name changed). Returns how many links moved; persists only if any did.
+    pub fn rename_source(&mut self, from: &str, to: &str) -> anyhow::Result<usize> {
+        let moved: Vec<RoutingLink> = self.config.links.iter().filter(|l| l.source == from).cloned().collect();
+        if moved.is_empty() || from == to {
+            return Ok(0);
+        }
+        for l in &moved {
+            self.config.links.remove(l);
+            self.config.links.insert(RoutingLink { source: to.to_string(), output: l.output.clone() });
+        }
+        self.persist()?;
+        Ok(moved.len())
+    }
+
     pub fn referenced_outputs(&self) -> BTreeSet<String> {
         self.config.links.iter().map(|l| l.output.clone()).collect()
     }
@@ -138,6 +153,24 @@ mod tests {
         store.add("airplay-in", "ap2-dev-dusche").unwrap(); // dup, no-op
         assert!(store.contains("airplay-in", "ap2-dev-dusche"));
         assert_eq!(RoutingStore::load(&path).unwrap().links().count(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn renaming_a_source_moves_its_links_and_nothing_else() {
+        let path = temp_path("rename");
+        let _ = std::fs::remove_file(&path);
+        let mut store = RoutingStore::load(&path).unwrap();
+        store.add("rtp-in-youtube-music", "ap2-dev-dusche").unwrap();
+        store.add("rtp-in-youtube-music", "ap2-dev-pioneer").unwrap();
+        store.add("airplay-in", "ap2-dev-dusche").unwrap();
+        assert_eq!(store.rename_source("rtp-in-youtube-music", "youtube-in-youtube-music").unwrap(), 2);
+        let reloaded = RoutingStore::load(&path).unwrap();
+        assert!(reloaded.contains("youtube-in-youtube-music", "ap2-dev-dusche"));
+        assert!(reloaded.contains("youtube-in-youtube-music", "ap2-dev-pioneer"));
+        assert!(reloaded.contains("airplay-in", "ap2-dev-dusche"));
+        assert_eq!(reloaded.links().count(), 3);
+        assert_eq!(store.rename_source("rtp-in-youtube-music", "youtube-in-youtube-music").unwrap(), 0);
         let _ = std::fs::remove_file(&path);
     }
 

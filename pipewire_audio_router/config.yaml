@@ -43,3 +43,9 @@ ingress: true
 ingress_port: 8099
 panel_icon: mdi:speaker-multiple
 panel_title: Audio Router
+# /share carries this add-on's PipeWire sockets (run.sh, PIPEWIRE_RUNTIME_DIR), so
+# the YouTube Music add-on, which maps /share too, plays straight into this graph —
+# see bridge-daemon/src/sources/youtube.rs.
+map:
+  - type: share
+    read_only: false

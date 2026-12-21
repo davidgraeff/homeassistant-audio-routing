@@ -498,6 +498,25 @@ impl GroupsStore {
         Ok(changed)
     }
 
+    /// Point every preset group that plays source `from` at source `to` instead
+    /// (a source whose node name changed). Returns how many moved; persists only
+    /// if any did.
+    pub fn rename_source(&mut self, from: &str, to: &str) -> anyhow::Result<usize> {
+        let mut moved = 0;
+        for preset in &mut self.config.presets {
+            for slot in preset.groups.values_mut() {
+                if slot.source.as_deref() == Some(from) {
+                    slot.source = Some(to.to_string());
+                    moved += 1;
+                }
+            }
+        }
+        if moved > 0 {
+            self.persist()?;
+        }
+        Ok(moved)
+    }
+
     fn persist(&self) -> anyhow::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -517,6 +536,24 @@ mod tests {
     }
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn renaming_a_source_moves_the_presets_that_play_it() {
+        let path = temp("rename-source");
+        let _ = std::fs::remove_file(&path);
+        let mut s = GroupsStore::load(&path).unwrap();
+        let a = s.create_music("Dusche", v(&["ap2-dev-dusche"]), None).unwrap();
+        let b = s.create_music("Office", v(&["ap2-dev-office"]), None).unwrap();
+        s.note_source(&a.id, Some("rtp-in-youtube-music")).unwrap();
+        s.note_source(&b.id, Some("airplay-in")).unwrap();
+        assert_eq!(s.rename_source("rtp-in-youtube-music", "youtube-in-youtube-music").unwrap(), 1);
+        let reloaded = GroupsStore::load(&path).unwrap();
+        let sources: Vec<Option<String>> = reloaded.presets().iter().flat_map(|p| p.groups.values().map(|g| g.source.clone())).collect();
+        assert!(sources.contains(&Some("youtube-in-youtube-music".to_string())));
+        assert!(sources.contains(&Some("airplay-in".to_string())));
+        assert!(!sources.contains(&Some("rtp-in-youtube-music".to_string())));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
