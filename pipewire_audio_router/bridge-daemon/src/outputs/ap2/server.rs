@@ -174,9 +174,13 @@ const RESUME_AFTER_SILENCE: Duration = Duration::from_secs(15);
 /// not wait for it (the relay wakes the task directly).
 const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
-/// After a refresh failed to bring a receiver back, how long until the next try.
-/// Needed because nothing else would: a member the refresh detached is no longer
-/// streamed to, so neither the keepalive nor the PTP watchdog looks at it.
+/// After a member was left without a session, how long until the next try: its first
+/// connect failed, or a refresh or rebuild could not bring it back. Needed because
+/// nothing else would: a member without a session is no longer streamed to, so neither
+/// the keepalive nor the PTP watchdog looks at it, and the reconciler sees the group's
+/// membership unchanged. On 2026-12-20 the Pioneer refused both first attempts while it
+/// was still booting after a power cycle, answered 37 s later, and stayed linked but
+/// silent until it was relinked by hand.
 const REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Bounds for the `GET /info` round-trip a refresh does first.
@@ -829,6 +833,17 @@ async fn reconnect_member(
     }
 }
 
+/// The members to retry from the start: those whose first connect failed, as if their
+/// last try was at `now`.
+fn stranded_from_start(failed: Vec<String>, now: Instant) -> HashMap<String, Instant> {
+    failed.into_iter().map(|n| (n, now)).collect()
+}
+
+/// The stranded members due for another try at `now`.
+fn retries_due(stranded: &HashMap<String, Instant>, now: Instant) -> Vec<String> {
+    stranded.iter().filter(|(_, at)| now.saturating_duration_since(**at) >= REFRESH_RETRY_INTERVAL).map(|(n, _)| n.clone()).collect()
+}
+
 /// Whether a member's receiver answers `GET /info` right now (see `outputs/ap2/probe.rs`).
 async fn answers(ctx: &MemberCtx, name: &str) -> bool {
     let Some((ip, _)) = ctx.member(name) else { return false };
@@ -851,7 +866,9 @@ async fn answers(ctx: &MemberCtx, name: &str) -> bool {
 /// one-way receivers (Yamaha WX-021) that no signal can watch. A receiver counts as
 /// two-way once it has answered in this daemon's lifetime, so until then it is refreshed.
 ///
-/// `stranded` holds the members whose rebuild failed and when that was last tried.
+/// `stranded` holds the members left without a session (a failed first connect, refresh
+/// or rebuild) and when that was last tried; each is retried every
+/// [`REFRESH_RETRY_INTERVAL`] once it answers `GET /info`.
 async fn refresh_sessions(
     ctx: &MemberCtx,
     sync_settings: &SharedSyncSettings,
@@ -864,7 +881,7 @@ async fn refresh_sessions(
         (s.ap2_idle_refresh_min(), s.ap2_max_session_age_min())
     };
 
-    let retry: Vec<String> = stranded.iter().filter(|(_, at)| at.elapsed() >= REFRESH_RETRY_INTERVAL).map(|(n, _)| n.clone()).collect();
+    let retry = retries_due(stranded, Instant::now());
     for name in retry {
         if conns.iter().any(|(n, _)| *n == name) {
             stranded.remove(&name); // something else brought it back meanwhile
@@ -1093,6 +1110,8 @@ pub fn start(
         // abandoned mid-connect stops connecting the *rest* of them and goes straight to
         // teardown — which is what stops the sender threads of the members already up.
         let mut shutting_down = false;
+        // Members whose first connect failed: retried from the steady-state loop below.
+        let mut failed_at_start: Vec<String> = Vec::new();
         for (name, ip, delay) in &members {
             if shutting_down {
                 tracing::info!("AP2 group: shutting down; skipping the remaining member(s) from '{name}'");
@@ -1134,6 +1153,7 @@ pub fn start(
                 }
                 Err(fail) => {
                     tracing::warn!("AP2: could not start '{}' ({}) @ {}Hz: {}", name, ip, rate, fail.msg);
+                    failed_at_start.push(name.clone());
                     // Surface it: this used to be a log line and nothing else — the
                     // output stayed green in the matrix and simply never played. The
                     // liveness probe overwrites/clears this on its next tick, which is
@@ -1191,7 +1211,7 @@ pub fn start(
             // idle rule, and at once when the relay sees audio resume.
             let mut refresh_tick = tokio::time::interval(REFRESH_CHECK_INTERVAL);
             refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut stranded: HashMap<String, Instant> = HashMap::new();
+            let mut stranded = stranded_from_start(failed_at_start, Instant::now());
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
@@ -1240,7 +1260,9 @@ pub fn start(
                                 );
                                 crate::outputs::ap2::health::Ap2Health::global()
                                     .set(&name, "Its AirPlay session stopped responding — rebuilding it".to_string());
-                                reconnect_member(&ctx, &name, "its session stopped responding", &mut conns, &mut fwd_tasks).await;
+                                if !reconnect_member(&ctx, &name, "its session stopped responding", &mut conns, &mut fwd_tasks).await {
+                                    stranded.insert(name, Instant::now());
+                                }
                             }
                         }
                     }
@@ -1252,7 +1274,9 @@ pub fn start(
                         // already makes lossy-not-fatal for whatever writes meanwhile —
                         // the same trade the connect loop above makes.
                         if let Some((name, reason)) = apply_command(&mut conns, cmd).await {
-                            reconnect_member(&ctx, &name, &reason, &mut conns, &mut fwd_tasks).await;
+                            if !reconnect_member(&ctx, &name, &reason, &mut conns, &mut fwd_tasks).await {
+                                stranded.insert(name, Instant::now());
+                            }
                         }
                     }
                 }
@@ -1380,6 +1404,15 @@ mod tests {
         assert_eq!(remaining_gap(Some(released), released + Duration::from_millis(700), gap), Some(Duration::from_millis(2300)));
         assert_eq!(remaining_gap(Some(released), released + gap, gap), None);
         assert_eq!(remaining_gap(Some(released), released + Duration::from_secs(60), gap), None);
+    }
+
+    #[test]
+    fn a_member_whose_first_connect_failed_is_retried_after_the_interval() {
+        let start = Instant::now();
+        let stranded = stranded_from_start(vec!["ap2-dev-pioneer".to_string()], start);
+        assert!(retries_due(&stranded, start + Duration::from_secs(10)).is_empty(), "not retried at once");
+        assert_eq!(retries_due(&stranded, start + REFRESH_RETRY_INTERVAL), vec!["ap2-dev-pioneer".to_string()]);
+        assert!(stranded_from_start(Vec::new(), start).is_empty());
     }
 
     #[test]

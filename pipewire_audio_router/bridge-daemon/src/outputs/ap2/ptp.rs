@@ -371,7 +371,9 @@ mod tests {
         let raw = || {
             let mut ts = Timespec::default();
             // SAFETY: valid timespec pointer.
-            unsafe { clock_gettime(4 /* CLOCK_MONOTONIC_RAW */, &mut ts) };
+            unsafe {
+                clock_gettime(4 /* CLOCK_MONOTONIC_RAW */, &mut ts)
+            };
             ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
         };
         let before = raw();
