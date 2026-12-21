@@ -110,7 +110,7 @@ they coexist rather than one replacing the other:
 | DIAL port | 8099 | **8098** (8099 is the router's) |
 | JS runtime | private Node 22 tarball (Raspbian ships 20) | distro nodejs 22 |
 | cookie jar | `~/.local/state/pi-ytmusic-receiver/cookies.txt` | the add-on's `/data/cookies.txt` |
-| provision cookies | `push_cookies.py` | `push_cookies.py --addon` |
+| provision cookies | `push_cookies.py` | `cookie_setup.py` (guided), or `push_cookies.py --addon` |
 | authenticated resolve | ~22 s local, ~7-10 s via remote cipher (both pre-daemon) | **0.1-0.3 s** through the VISIONOS request, audio **0.2-0.6 s** after the receiver starts a track (2026-10-17); yt-dlp, now only the fallback, ~1.3 s warm |
 
 The app directory stays canonical on the Pi side because that role is installed by copying

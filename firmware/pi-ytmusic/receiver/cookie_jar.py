@@ -201,6 +201,11 @@ DEFAULT_PROBE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 JS_CHALLENGE_MARKERS = ("No video formats found", "n challenge", "JavaScript runtime",
                         "challenge solver")
 
+#: Substrings of yt-dlp's warning when Google dropped the login cookies during a
+#: request: the session behind the jar is dead, although the jar still carries
+#: every login cookie. The probe itself may still succeed, anonymously.
+SESSION_DEAD_MARKERS = ("cookies are no longer valid",)
+
 #: Substrings that mean "the probe video is the problem, not the credentials".
 PROBE_DEAD_MARKERS = ("Video unavailable", "Private video", "has been removed",
                       "This video is not available", "video is unavailable")

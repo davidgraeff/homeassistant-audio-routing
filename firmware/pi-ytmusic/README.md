@@ -69,7 +69,17 @@ and route it wherever you want the music.
 ## Cookies (for Premium / ad-free, and increasingly to resolve at all)
 
 The jar is a **live, rotating credential**: `yt-dlp --cookies FILE` reads from *and writes
-back to* FILE. Provision it from a workstation with a browser:
+back to* FILE. For the **Home Assistant add-on**, run the guide from a workstation with Firefox:
+
+```bash
+./cookie_setup.py              # does what is missing; "Next step: ..." when it needs you
+```
+
+It keeps a current yt-dlp in `~/.local/share/ytdlp-venv`, and does nothing while the add-on's
+login still works. Otherwise it opens a dedicated Firefox profile `ytm` at music.youtube.com,
+waits for you to sign in and close the window, then exports, pushes and checks the cookies.
+Don't open that profile otherwise (the next paragraphs say why). For the Pi, or another
+browser, use the tool underneath directly:
 
 ```bash
 ./push_cookies.py --from-browser firefox:ytm     # extract, filter, push, verify
@@ -103,6 +113,17 @@ yt-dlp downloads the challenge solver only from GitHub, and with `ejs:npm` it sk
 download and then finds no formats — a symptom indistinguishable from having no JS runtime.
 Use `--ytdlp <venv>/bin/yt-dlp --remote-components none` if you would rather install the
 package than fetch at runtime.
+
+**A stale workstation yt-dlp** fails differently once the jar is signed in: YouTube answers
+the probe with *"The page needs to be reloaded"*. Ubuntu's packaged yt-dlp was 2026.03.17 in
+December 2026 and failed this way; 2026.12.12 from a venv resolved with the same cookies. The
+tool reports a yt-dlp older than 60 days as the likely cause and prints the venv commands.
+
+**A running Firefox** keeps recent cookie changes, a fresh login among them, in
+`cookies.sqlite-wal` until it checkpoints, and yt-dlp copies only `cookies.sqlite`. An export
+taken right after signing in therefore looked signed out. The tool copies both files to a
+private temp folder and merges them there before yt-dlp reads them. It also finds profiles of
+the snap Firefox (`~/snap/firefox/common/.mozilla/firefox`, Ubuntu's default) and the flatpak.
 
 `yt-dlp` on the Pi comes from pip in `~/.local/share/pi-ytmusic-venv` — never apt (Debian's
 is over a year stale) — together with **`yt-dlp-ejs`** and **`yt-dlp-remote-cipher`**, and
@@ -172,6 +193,7 @@ add-on before making sound.
 | Path | What |
 |---|---|
 | `setup_pi_ytmusic.py` | The whole configurator: packages, PipeWire drop-in, app install, systemd units, verification |
+| `cookie_setup.py` | Runs on a **workstation**: the guided add-on login (current yt-dlp, dedicated Firefox profile, sign-in, export, push, check) |
 | `push_cookies.py` | Runs on a **workstation**: extract/filter/push the cookie jar and prove it resolves on the Pi |
 | `receiver/index.js` | Entry point: env config, DIAL bind-address choice, receiver wiring |
 | `receiver/player.js` | `Player` implementation mapping cast commands to mpv |

@@ -13,6 +13,8 @@ receiver's jar and proves it actually resolves a video there.
     ./push_cookies.py --from-browser firefox --addon        # target the HA add-on
     ./push_cookies.py --addon --check                       # liveness only, in the add-on
 
+For the add-on, ./cookie_setup.py wraps all of this into one guided run.
+
 WHY THIS IS "PROVISION", NOT "SYNC"
 -----------------------------------
 `yt-dlp --cookies FILE` *reads from and dumps the jar back into* FILE. The copy on
@@ -40,6 +42,8 @@ import datetime as dt
 import os
 import pathlib
 import shlex
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -93,6 +97,7 @@ from cookie_jar import (  # noqa: E402
     DEFAULT_PROBE_URL,
     JS_CHALLENGE_MARKERS,
     PROBE_DEAD_MARKERS,
+    SESSION_DEAD_MARKERS,
     analyse,
     filter_google,
     parse_jar,
@@ -134,25 +139,114 @@ def list_firefox_profiles() -> list[str]:
     naming a profile directory that exists on disk but is not the one the browser
     actually uses.
     """
+    return [
+        f"{name}{' (default)' if default else ''}"
+        for name, _path, default in firefox_profiles()
+    ]
+
+
+#: Where Firefox keeps profiles.ini: the classic location, the snap (Ubuntu's
+#: default Firefox), the flatpak, and the XDG location newer builds use.
+FIREFOX_ROOTS = (
+    "~/.mozilla/firefox",
+    "~/snap/firefox/common/.mozilla/firefox",
+    "~/.var/app/org.mozilla.firefox/.mozilla/firefox",
+    "~/.config/mozilla/firefox",
+)
+
+
+def firefox_profiles() -> list[tuple[str, str, bool]]:
+    """(name, absolute directory, is_default) for every profile in every
+    profiles.ini found under FIREFOX_ROOTS."""
     import configparser
 
-    path = os.path.expanduser("~/.mozilla/firefox/profiles.ini")
-    if not os.path.isfile(path):
-        return []
-    cp = configparser.ConfigParser()
-    try:
-        cp.read(path)
-    except configparser.Error:
-        return []
     out = []
-    for section in cp.sections():
-        if not section.startswith("Profile"):
+    for root in FIREFOX_ROOTS:
+        root = os.path.expanduser(root)
+        ini = os.path.join(root, "profiles.ini")
+        if not os.path.isfile(ini):
             continue
-        name = cp[section].get("Name")
-        if not name:
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(ini)
+        except configparser.Error:
             continue
-        out.append(f"{name}{' (default)' if cp[section].get('Default') == '1' else ''}")
+        for section in cp.sections():
+            if not section.startswith("Profile"):
+                continue
+            sec = cp[section]
+            name, rel = sec.get("Name"), sec.get("Path")
+            if not name or not rel:
+                continue
+            path = os.path.join(root, rel) if sec.get("IsRelative", "1") == "1" else rel
+            out.append((name, path, sec.get("Default") == "1"))
     return out
+
+
+def firefox_profile_dir(profile: str | None) -> str:
+    """The profile directory a `firefox[:PROFILE]` spec names: a path as given,
+    else a profile NAME from profiles.ini, else (no profile) the default one."""
+    if profile and os.sep in profile:
+        path = os.path.expanduser(profile)
+        if not os.path.isdir(path):
+            sys.exit(f"no Firefox profile directory at {path}")
+        return path
+    profiles = firefox_profiles()
+    if not profiles:
+        sys.exit("no Firefox profiles.ini found under " + ", ".join(FIREFOX_ROOTS))
+    if profile:
+        for name, path, _ in profiles:
+            if name == profile:
+                return path
+        sys.exit(
+            f"no Firefox profile named {profile!r}; registered: "
+            + ", ".join(n for n, _, _ in profiles)
+        )
+    for _, path, default in profiles:
+        if default:
+            return path
+    return profiles[0][1]
+
+
+def firefox_snapshot(spec: str) -> tuple[str, str] | None:
+    """For a Firefox spec, a merged private copy of the profile's cookie store.
+
+    Returns (spec for yt-dlp, temp directory to delete), or None for any other
+    browser. While Firefox runs, recent cookies (a fresh login among them) sit
+    in cookies.sqlite-wal, and yt-dlp copies only cookies.sqlite, so it would
+    see a signed-out store. Copying both files and checkpointing the copy
+    folds the log in; yt-dlp then reads that copy.
+    """
+    browser, _, rest = spec.partition(":")
+    if browser != "firefox":
+        return None
+    profile, _, container = rest.partition("::")
+    src = firefox_profile_dir(profile or None)
+    db = os.path.join(src, "cookies.sqlite")
+    if not os.path.isfile(db):
+        sys.exit(f"no cookies.sqlite in the Firefox profile {src}")
+    tmp = tempfile.mkdtemp(prefix="ytm-ff-")  # 0700
+    try:
+        # Database first, log second: a log frame copied mid-write fails its
+        # checksum and SQLite drops it, which only loses that newest frame.
+        shutil.copyfile(db, os.path.join(tmp, "cookies.sqlite"))
+        if os.path.isfile(db + "-wal"):
+            shutil.copyfile(db + "-wal", os.path.join(tmp, "cookies.sqlite-wal"))
+        if container and os.path.isfile(os.path.join(src, "containers.json")):
+            shutil.copyfile(os.path.join(src, "containers.json"), os.path.join(tmp, "containers.json"))
+        for name in os.listdir(tmp):
+            os.chmod(os.path.join(tmp, name), 0o600)
+        con = sqlite3.connect(os.path.join(tmp, "cookies.sqlite"))
+        try:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error) as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit(f"could not copy the Firefox cookie store from {src}: {e}")
+    print(f"  reading a merged copy of {db} (+ -wal)")
+    return (f"firefox:{tmp}" + (f"::{container}" if container else ""), tmp)
 
 
 def inspect(rows: list[list[str]]) -> bool:
@@ -182,7 +276,7 @@ def inspect(rows: list[list[str]]) -> bool:
         profiles = list_firefox_profiles()
         if profiles:
             print(f"\n  Firefox profiles registered in profiles.ini: {', '.join(profiles)}")
-            print("  (A profile *directory* under ~/.mozilla/firefox can exist without being")
+            print("  (A profile *directory* can exist on disk without being")
             print("   listed here — extracting from one of those gets you a stale, and often")
             print("   signed-out, cookie store. Pass the profile NAME, not the directory.)")
         print(
@@ -212,6 +306,38 @@ def inspect(rows: list[list[str]]) -> bool:
 # --- extraction / transport --------------------------------------------------
 
 
+#: A local yt-dlp older than this gets named as the likely cause of a failure.
+STALE_YTDLP_DAYS = 60
+
+
+def ytdlp_age_days() -> int | None:
+    """Days since the release of `YTDLP`, from its date-shaped version (YYYY.MM.DD)."""
+    try:
+        v = subprocess.run([YTDLP, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+        released = dt.date(*(int(x) for x in v.split(".")[:3]))
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return None
+    return (dt.date.today() - released).days
+
+
+class DeadSession(Exception):
+    """The browser's login cookies are there, but Google no longer accepts them."""
+
+
+def _extract(jar: str, spec: str, remote: list[str]) -> subprocess.CompletedProcess:
+    return run([
+        YTDLP,
+        "--js-runtimes", LOCAL_JS_RUNTIME,
+        *remote,
+        "--cookies-from-browser", spec,
+        "--cookies", jar,
+        "--skip-download", "--simulate",
+        "--quiet",  # no --no-warnings: SESSION_DEAD_MARKERS is a warning
+        "--print", "%(title)s",
+        PROBE_URL,
+    ], capture_output=True)
+
+
 def extract_from_browser(spec: str) -> str:
     """Dump cookies via yt-dlp's own browser support (handles Firefox's sqlite and
     Chromium's keyring-encrypted store, so we do not reimplement either).
@@ -231,17 +357,12 @@ def extract_from_browser(spec: str) -> str:
     tmp.close()
     os.chmod(tmp.name, 0o600)
     remote = ["--remote-components", REMOTE_COMPONENTS] if REMOTE_COMPONENTS else []
-    r = run([
-        YTDLP,
-        "--js-runtimes", LOCAL_JS_RUNTIME,
-        *remote,
-        "--cookies-from-browser", spec,
-        "--cookies", tmp.name,
-        "--skip-download", "--simulate",
-        "--quiet", "--no-warnings",
-        "--print", "%(title)s",
-        PROBE_URL,
-    ], capture_output=True)
+    snapshot = firefox_snapshot(spec)
+    try:
+        r = _extract(tmp.name, snapshot[0] if snapshot else spec, remote)
+    finally:
+        if snapshot:
+            shutil.rmtree(snapshot[1], ignore_errors=True)
     if r.returncode != 0:
         os.unlink(tmp.name)
         err = (r.stderr or "").strip()
@@ -265,12 +386,26 @@ def extract_from_browser(spec: str) -> str:
                 f" for the challenge solver yt-dlp downloads only from GitHub, so 'ejs:npm'\n"
                 f" does NOT work — see https://github.com/yt-dlp/yt-dlp/wiki/EJS)"
             )
+        stale = ytdlp_age_days()
+        if stale is not None and stale > STALE_YTDLP_DAYS:
+            sys.exit(
+                f"extraction failed:\n{err}\n\n"
+                f"`{YTDLP}` is {stale} days old, and YouTube changes faster than that\n"
+                f"(a stale yt-dlp with a signed-in jar typically fails with 'The page needs\n"
+                f"to be reloaded'). Use a current one, the way the add-on does:\n"
+                f"    python3 -m venv ~/.local/share/ytdlp-venv\n"
+                f"    ~/.local/share/ytdlp-venv/bin/pip install -U yt-dlp yt-dlp-ejs\n"
+                f"    ./push_cookies.py --ytdlp ~/.local/share/ytdlp-venv/bin/yt-dlp --from-browser {spec}"
+            )
         sys.exit(
             f"extraction failed:\n{err}\n\n"
             f"Check the browser/profile spec (e.g. firefox, firefox:ytm, brave, "
             f"'chromium:Profile 1'). Firefox profile NAMES come from "
-            f"~/.mozilla/firefox/profiles.ini."
+            f"profiles.ini (also under ~/snap/firefox for the snap)."
         )
+    if any(m in (r.stderr or "") for m in SESSION_DEAD_MARKERS):
+        os.unlink(tmp.name)
+        raise DeadSession(spec)
     print(f"  extracted, and cookies resolve locally: {(r.stdout or '').strip()!r}")
     with open(tmp.name) as f:
         text = f.read()
@@ -455,7 +590,13 @@ def main() -> None:
 
     if args.from_browser:
         print(f"== Extracting cookies from {args.from_browser} ==")
-        raw = extract_from_browser(args.from_browser)
+        try:
+            raw = extract_from_browser(args.from_browser)
+        except DeadSession:
+            sys.exit(
+                "the browser has login cookies, but Google no longer accepts them: the\n"
+                "session was signed out or rotated. Sign in again in that profile, close\n"
+                "it, and export again (./cookie_setup.py does all of this).")
     else:
         with open(args.file) as f:
             raw = f.read()

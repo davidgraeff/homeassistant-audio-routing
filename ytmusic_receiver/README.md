@@ -58,9 +58,13 @@ To push an uncommitted build from the workstation:
 ./scripts/deploy-dev.sh ytmusic
 ```
 
-`firmware/pi-ytmusic/push_cookies.py --addon` still works and is the scriptable path; the
-page and the tool judge a jar with the same code (`receiver/cookie_jar.py`), so they cannot
-disagree about what a valid jar is.
+From a workstation with Firefox, `firmware/pi-ytmusic/cookie_setup.py` does the whole login
+in one run: it installs a current yt-dlp, opens a dedicated Firefox profile for you to sign in
+when the add-on's login is missing or dead, exports the cookies, pushes them and checks them in
+the add-on. It prints every step that needs you as "Next step", and a rerun continues where the
+last one stopped. `firmware/pi-ytmusic/push_cookies.py --addon` is the lower-level tool it uses;
+the page and both tools judge a jar with the same code (`receiver/cookie_jar.py`), so they
+cannot disagree about what a valid jar is.
 
 ## Options
 
