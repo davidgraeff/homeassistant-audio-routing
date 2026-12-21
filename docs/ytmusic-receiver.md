@@ -2,7 +2,9 @@
 
 The **Cast button in the YouTube Music phone app** targets the house audio system: the
 phone's own transport controls (play/pause/skip/seek/volume) drive playback, and the audio
-arrives in the router as an ordinary RTP source that can be routed to any set of outputs.
+arrives in the router as a source that can be routed to any set of outputs — in the Home
+Assistant add-on a **YouTube Music input** of the router, played straight into its graph;
+on the Raspberry Pi an ordinary RTP source.
 **Home Assistant can drive it too, without a phone** — pause, skip, show the queue and
 start one of the recently played playlists, through a plain `media_player`
 ([*Control from Home Assistant*](#control-from-home-assistant)).
@@ -15,7 +17,9 @@ the Home Assistant deployment in [`ytmusic_receiver/`](../ytmusic_receiver/READM
 add-on installable from **this repository's own store and nowhere else**: it is not submitted
 to any community store, and whether its GHCR image package is public at all is a decision for
 whoever owns the repository, not something the build workflow assumes. The audio-router add-on
-itself knows nothing about YouTube; from its point of view this is just another RTP source.
+itself knows nothing about YouTube: it owns each input's name, auto-stop and node
+(`sources/youtube.rs`), and the add-on everything else; the Pi's stream is just another RTP
+source to it.
 
 If the routing side is unfamiliar, read
 [`architecture.md`](../pipewire_audio_router/docs/architecture.md) §3 (*Sources — audio into
@@ -26,77 +30,34 @@ the graph*) first; project-level context is in
 
 ## Signal path
 
+In the Home Assistant add-on:
+
 ```
 YTM app on phone
       │  DIAL (SSDP discovery) + Lounge API (control)
       ▼
-yt-cast-receiver  (Node service)
+yt-cast-receiver  (Node service, one cast target per router input)
       │  JSON IPC  (loadfile / pause / seek / volume / time-pos)
       ▼
-mpv --idle          (yt-dlp resolver + decoder + buffer)
-      │  PipeWire stream, pinned to →
+mpv --idle          (one per input: yt-dlp resolver + decoder + buffer)
+      │  PipeWire client of the ROUTER's PipeWire, through its socket in /share
       ▼
-sink  ytm-out  (module-rtp-sink)  ──UDP/RTP──▶  audio-router add-on
-                                                      │
-                                                      ▼
-                                    RTP source, 48 kHz  ("YouTube Music")
-                                                      │
-                                                      ▼
-                                         routing matrix → outputs
+youtube-in-<id>  (the router's node for that input)
+      │  monitor
+      ▼
+routing matrix → outputs
 ```
 
-Two processes — the Node receiver and one long-lived `mpv` — plus one PipeWire module. The
-router side needs no code: an RTP source at 48 kHz is the whole integration.
+The router lists the inputs (`GET /api/youtube`); the add-on runs one cast target per input
+and follows changes while it runs (`routerinputs.js`). One graph, one clock, float samples
+end to end — no RTP, no jitter buffer, and no PipeWire of the add-on's own.
 
-## Why DIAL + Lounge, and not Google Cast
+On the Raspberry Pi, which plays into a router on another machine:
 
-Google Cast *receive* is closed: a sender authenticates the receiver over CASTV2 and
-requires a Google-signed device certificate that only exists on real Cast hardware. The one
-working exploit replays precomputed signatures extracted from a commercial Android app,
-with certificates that expire every 48 hours, and only works against Chrome (whose
-Openscreen build skips nonce checking). Phone senders check the nonce.
-
-YouTube — uniquely among Google's apps — kept its **pre-Cast** path alive: **DIAL**
-(SSDP/UPnP) for discovery plus the unofficial **Lounge API** for control. No device
-certificates, no crypto to defeat.
-[`yt-cast-receiver`](https://github.com/patrickkfkan/yt-cast-receiver) implements both and is
-actively maintained ([Volumio's YouTube Cast Receiver
-plugin](https://github.com/patrickkfkan/volumio-ytcr) is the reference consumer). Only the
-DIAL app name **`YouTube`** is registered — there is no `YouTubeMusic` app, because the
-YouTube family shares one DIAL app plus Lounge.
-
-The consequence that shapes everything else: **DIAL/Lounge is a control plane only.** The
-phone never sends audio. It sends *"play video id X at position Y"*, and **we** are the
-player — we resolve, fetch, decode and pace the stream, and report position and volume back
-so the app's UI stays in sync. This is closer to
-[`pw/player.rs`](../pipewire_audio_router/bridge-daemon/src/pw/player.rs) than to
-[`sources/airplay.rs`](../pipewire_audio_router/bridge-daemon/src/sources/airplay.rs): there is
-no incoming PCM to buffer.
-
-### Design pillars
-
-| Pillar | Choice |
-|---|---|
-| Discovery + control | DIAL + Lounge via `yt-cast-receiver` (Node ≥ 18) — no Cast, no device certs |
-| Player | **`mpv --idle` over JSON IPC** — it already contains `yt-dlp`, the decoder, the buffer and seek |
-| Transport to the router | `module-rtp-sink` on its own port, S16LE/**48000**/2 |
-| Router side | An ordinary RTP source, `rate = 48000`. The one daemon feature it uses beyond that, the control announcement, is producer-agnostic: the router stores a URL and never relays a command |
-| Control surface | The phone app, and Home Assistant's `media_player.youtube_music` through the receiver's own control API — both drive one player, and a connected phone sees every change. The router's per-output volume still applies to the fan-out |
-| Reporting back | Now-playing over the daemon's generic `POST /api/now_playing/report`; where the control API is, over the equally generic `POST /api/control/report` |
-
-**Why a dedicated RTP port rather than mixing into `bt-bridge-rtp`:** each RTP source
-carries its own `rate`
-([`RtpSourceConfig`](../pipewire_audio_router/bridge-daemon/src/sources/rtp.rs)). YouTube
-audio is natively **48 kHz** (Opus) and the router's graph runs at 48 kHz, so a dedicated
-source at 48000 avoids a resample on the sender *and* in the router, while Bluetooth keeps
-its 44100. It also makes the two independently routable, which is what you actually want.
-
-**Not in scope:** any YouTube-specific presence in the add-on, its UI or its API;
-sample-tight sync with other sources (this is a normal RTP source with a jitter buffer);
-casting from the *YouTube* app (it likely works, but it is not a goal); and supporting
-anyone else's install.
-
----
+```
+yt-cast-receiver → mpv → sink ytm-out (module-rtp-sink) ──UDP/RTP──▶ audio-router add-on
+                                                     RTP source, 48 kHz → routing matrix → outputs
+```
 
 ## Two deployments of one receiver
 
@@ -106,7 +67,7 @@ they coexist rather than one replacing the other:
 | | Raspberry Pi (Zero 2 W) | HA add-on (`ytmusic_receiver/`) |
 |---|---|---|
 | install | `scp -r firmware/pi-ytmusic` + `setup_pi_ytmusic.py` | `./scripts/deploy-dev.sh ytmusic` |
-| RTP port | 46001 | **46002** (separate router source) |
+| into the router | RTP to port 46001 (an RTP source) | straight into the router's graph, one YouTube Music input per cast target |
 | DIAL port | 8099 | **8098** (8099 is the router's) |
 | JS runtime | private Node 22 tarball (Raspbian ships 20) | distro nodejs 22 |
 | cookie jar | `~/.local/state/pi-ytmusic-receiver/cookies.txt` | the add-on's `/data/cookies.txt` |
@@ -119,8 +80,8 @@ before building (Docker cannot `COPY` from outside its build context), and that 
 gitignored.
 
 **Why the add-on is worth having even though the Pi works:** it halves the cold start (the
-JS challenge is CPU-bound), frees the Zero's CPU, and puts the RTP on loopback instead of
-the 2.4 GHz radio the Zero shares with Bluetooth. **Why the Pi is worth keeping:** it is
+JS challenge is CPU-bound), frees the Zero's CPU, and plays straight into the router's
+graph instead of over the 2.4 GHz radio the Zero shares with Bluetooth. **Why the Pi is worth keeping:** it is
 independent of Home Assistant restarts and updates.
 
 The add-on runs `apt`/`npm`/`pip` in its image, so it is **built on the workstation and
@@ -180,11 +141,10 @@ contract with the add-on's Sources tab; this role is invisible to it by design.
 
 ### Home Assistant add-on
 
-Install it from the add-on store like any other add-on, start it, and open its panel — the
-[admin page](#the-admin-page) does the rest of the setup (the RTP source and the cookie jar),
-which is what makes this a click-to-install add-on rather than a workstation errand.
-`.github/workflows/build-addon.yml` publishes the image for `amd64`/`aarch64`, so Supervisor
-pulls rather than assembles it on the device.
+Install it from the add-on store like any other add-on, start it, add a **YouTube Music**
+input on the audio router's Sources page, and open this add-on's panel for the YouTube
+account — the [admin page](#the-admin-page). `.github/workflows/build-addon.yml` publishes
+the image for `amd64`/`aarch64`, so Supervisor pulls rather than assembles it on the device.
 
 To push an uncommitted build from the workstation instead:
 
@@ -195,20 +155,57 @@ To push an uncommitted build from the workstation instead:
 That stages the shared app ([`scripts/stage-ytmusic-receiver.sh`](../scripts/stage-ytmusic-receiver.sh),
 the same step CI runs), builds the image, pushes it to GHCR, and has Supervisor pull it
 (`image:` is set in `config.yaml`, which makes Supervisor treat even a local add-on as
-image-based). Options are `device_name`, `rtp_host`/`rtp_port` (default `127.0.0.1:46002`),
-`dial_port` (8098), `cipher_url`, `bind_address`, `report_metadata` and `log_level`.
+image-based). Options are `cipher_url`, `pot_provider_url`, `bind_address`,
+`audio_cache_mb` and `log_level`; names, auto-stop and how many cast targets there are
+belong to the router.
 
 The container needs `host_network: true` for two independent reasons — DIAL discovery is
 SSDP multicast on `239.255.255.250:1900`, so the phone can only find the receiver if it
-shares the host's LAN interface; and the RTP goes to the audio-router add-on, which is
-loopback on the same host. `SYS_NICE` lets PipeWire's realtime module raise its data loop to
-`SCHED_FIFO`. The ingress panel is a **setup** page, not a remote: playback is driven by the
-phone's app or by Home Assistant's `media_player` (below).
+shares the host's LAN interface; and the router's API is on the same host's loopback.
+`/share` is mapped read-only for the router's PipeWire socket. `SYS_NICE` lets each player's
+PipeWire client raise its data thread to `SCHED_FIFO`. The ingress panel is a **setup and
+diagnostics** page, not a remote: playback is driven by the phone's app or by Home
+Assistant's `media_player` (below).
 
-[`rootfs/run.sh`](../ytmusic_receiver/rootfs/run.sh) generates the `ytm-out` RTP sink from
-the options (a static drop-in cannot know the configured host/port), starts a private D-Bus
-+ pipewire + wireplumber, kicks off a background `pip install --upgrade` of the resolver
-stack, and `exec`s node so it becomes PID 1 and receives Supervisor's `SIGTERM` directly.
+[`rootfs/run.sh`](../ytmusic_receiver/rootfs/run.sh) refreshes the resolver stack, passes the
+streams of the RTP era for the one-time hand-over (below), and `exec`s node so it becomes
+PID 1 and receives Supervisor's `SIGTERM` directly.
+
+#### Inputs of the router (`routerinputs.js`, `routeraudio.js`)
+
+- **The list:** `RouterInputs` reads `GET /api/youtube` every 5 s. A new input starts a cast
+  target (its own DIAL server, Lounge screens, mpv and control API), a removed one stops, a
+  renamed one restarts with the new name; an auto-stop change is applied in place. Changes
+  are applied one at a time, in order.
+- **Local state:** `inputs.json` maps each router input to its state directory and ports
+  (DIAL 8098, then 8111-8126; control 8094, then 8131-8146). The input that took over the
+  original stream keeps that stream's state — the library's own store in `/data/state` —
+  so the phone still recognises the device; every other one gets `streams/<id>/`.
+- **Playing:** each mpv gets `PIPEWIRE_REMOTE` = the router's socket,
+  `--audio-device=pipewire/youtube-in-<id>`, `--audio-client-name=youtube-play-<id>` (the
+  router leaves `youtube-play-*` out of its source list) and `node.dont-reconnect`, so a
+  removed node never sends the music on to some default sink. Not `node.dont-fallback`:
+  WirePlumber 0.5 misses the named target on a new stream's first pass, and with that set
+  it destroys the stream instead of finding the target on the next one.
+- **When the router restarts:** an mpv connected to a PipeWire that went away never
+  reconnects — measured 2026-12-21, it failed every following song with "Host is down",
+  while a fresh mpv played at once. So `--audio-fallback-to-null` keeps the song going
+  silently, `routeraudio.js` watches the socket (device, inode and change time, every
+  second), and when it is back — and the router lists every input's node as `present`
+  again — each player restarts and reloads its song at the position it reached, paused if
+  it was (`MpvPlayer.reattach`). Nothing is skipped.
+- **The hand-over, once:** on an install that ran the RTP version (its saved options still
+  hold `rtp_port` or `device_name`; a fresh install starts with no input), the first start
+  without `inputs.json` hands the RTP-era streams (`YTCR_LEGACY_STREAMS`) to the router: `POST /api/youtube/adopt`
+  turns the RTP source on each stream's port into a YouTube Music input with the same id
+  and label, moving its routing links and presets; a stream without one is created with
+  `POST /api/sources` — so is one whose port a Bluetooth bridge sends to. A hand-over the
+  router refuses or cannot answer is tried again at the next poll. The router remembers the
+  adopted port, so a retry is harmless, and Home Assistant keeps the old media player until
+  the new input has announced itself, then moves it over — same entity id.
+- **Failures:** an input whose cast target will not start (a port in use, mpv not coming
+  up) is cleaned up and retried every 30 s without holding up the others; the activity
+  list says why. At most 17 inputs, one per DIAL port in the pool.
 
 ### The admin page
 
@@ -218,15 +215,16 @@ two must agree or the panel proxies to nothing). One `http` server and one stati
 [`admin.html`](../firmware/pi-ytmusic/receiver/admin.html): no framework and no build step,
 because the app is shared verbatim with the Pi role, which is installed by plain `scp -r`.
 
-It exists because casting is audible only if two things *outside* the phone's app are true,
-and both used to be workstation errands:
+It exists because casting is audible only if things *outside* the phone's app are true:
 
-- **the RTP source on the router.** The page finds it by the only thing both ends agree on —
-  the UDP port this receiver transmits to, not the label, which the user may rename. One
-  button creates it, or corrects `rate`/`ignore_ssrc` on an existing one; the correcting
-  `PUT` re-sends the whole config with only those fields replaced, because
-  `PUT /api/sources/{id}` *replaces* the config object and a partial body would silently
-  reset a tuned `latency_msec`.
+- **the route into the router.** In the add-on: whether the router answers, whether its
+  PipeWire socket is there to play into, and which inputs it lists — inputs are added and
+  named on the router, not here. On the Pi: the RTP source on the router, found by the only
+  thing both ends agree on — the UDP port this receiver transmits to, not the label, which
+  the user may rename. One button creates it, or corrects `rate`/`ignore_ssrc` on an
+  existing one; the correcting `PUT` re-sends the whole config with only those fields
+  replaced, because `PUT /api/sources/{id}` *replaces* the config object and a partial body
+  would silently reset a tuned `latency_msec`.
 - **the cookie jar.** Upload a `cookies.txt`, and the page says whether it can authenticate
   before storing it — same verdict `push_cookies.py` gives, because both call
   [`cookie_jar.py`](../firmware/pi-ytmusic/receiver/cookie_jar.py). *Test playback* runs the
@@ -235,17 +233,19 @@ and both used to be workstation errands:
   unless confirmed, because that jar rotates and overwriting it backwards can invalidate the
   session.
 
-It also answers "why is nothing playing" without the log: whether the `ytm-out` sink actually
-loaded (run.sh only warns about that once, at boot), whether a phone is connected, what mpv
+It also answers "why is nothing playing" without the log: whether the audio has somewhere
+to go (the router's socket in the add-on, the `ytm-out` sink on the Pi), whether a phone is
+connected, what mpv
 is doing (asked over its IPC socket, so there is no second copy of the state to go stale),
 the yt-dlp version, and whether the long-lived resolver is running.
 
-And it holds the receiver's one setting of its own, the **auto-stop**
+And it shows the **auto-stop**
 ([`playlimit.js`](../firmware/pi-ytmusic/receiver/playlimit.js)): the most it plays without a
 break — default **3 hours**, `0` never stops — after which it stops by itself, because a
 radio never ends and a long playlist runs for hours, so music started and forgotten plays to
-an empty room. Saved through `POST /api/settings` (`{"max_continuous_play_minutes": N}`)
-into `settings.json` in the state directory, next to the play history, and in effect at once.
+an empty room. In the add-on it is set per input on the router's Sources page and only shown
+here; on the Pi it is saved through `POST /api/settings` (`{"max_continuous_play_minutes": N}`).
+Either way it lands in `settings.json` in the state directory and is in effect at once.
 
 - **What counts** is time spent *playing*, sampled every 30 s. A pause or stop of 10 minutes
   or more is a break and starts the count again; so does somebody starting something on
@@ -264,17 +264,20 @@ into `settings.json` in the state directory, next to the play history, and in ef
 **On the Pi it is off unless asked for** (`setup_pi_ytmusic.py --admin-port`). That is a
 security decision, not a default: in the add-on the page sits behind ingress, which
 authenticates the visitor, whereas on the Pi it would be an unauthenticated LAN endpoint that
-*writes a Google credential*. Nothing else about the two deployments differs here.
+*writes a Google credential*. The other difference: in the add-on the auto-stop is the
+router's to set (`POST /api/settings` answers `409` there) and the route section shows the
+router's inputs instead of an RTP source.
 
 ### The router side
 
-The add-on's admin page does this in one click (above). By hand in the router's Sources tab,
-or over its API, it is an RTP source per deployment —
+For the add-on it is a **YouTube Music** input on the router's Sources page (name and
+auto-stop; see *Inputs of the router* above). For the Pi it is an RTP source — the admin
+page's button, or by hand in the router's Sources tab or over its API:
 
 | | value |
 |---|---|
 | name | e.g. *YouTube Music* |
-| port | `46001` (Pi) / `46002` (add-on) |
+| port | `46001` |
 | rate | `48000` |
 | `source_addr` | `0.0.0.0` (unicast) |
 | `ignore_ssrc` | `true` |
@@ -1171,9 +1174,10 @@ step (`yt-cast-receiver` ships JS + typings, so plain Node runs it):
 | File | Role |
 |---|---|
 | `index.js` | Config from env, DIAL bind-address selection, receiver wiring per stream, `SIGTERM` shutdown |
-| `streams.js` | The streams one process runs (`YTCR_STREAMS`, written by the add-on's run.sh): each a cast target with its own DIAL port, sink, RTP port, control port and state directory; one stream from the old variables without it |
-| `streamconfig.js` | The extra streams as the admin page edits them: checked like run.sh would, then saved into the add-on's options through the Supervisor |
-| `filestore.js` | A yt-cast-receiver data store in one JSON file, so each extra stream keeps its own Lounge screens (the first keeps the library's default store) |
+| `routerinputs.js` | The add-on's streams: the router's YouTube Music inputs (`GET /api/youtube`), their local state and ports (`inputs.json`), and the one-time hand-over of the RTP-era streams |
+| `routeraudio.js` | Watches the router's PipeWire socket and restarts the players when it is back |
+| `streams.js` | The streams of a fixed list (`YTCR_STREAMS`, the Pi): each a cast target with its own DIAL port, sink, RTP port, control port and state directory; one stream from the old variables without it |
+| `filestore.js` | A yt-cast-receiver data store in one JSON file, so every stream but the original one keeps its own Lounge screens (the original keeps the library's default store) |
 | `player.js` | `MpvPlayer extends Player` — the nine abstract methods, plus `end-file` → advance queue |
 | `mpv.js` | JSON-IPC client: spawns one long-lived `mpv --idle`, request/reply by `request_id`, re-emits mpv events, forwards mpv's stderr into the log, respawns mpv if it dies |
 | `resolver.js` | Pre-resolves the next track to a direct URL; remote-cipher-first with a local fallback |
@@ -1194,10 +1198,12 @@ Everything is configured by environment variable, so the systemd unit (or `run.s
 single place that describes an install: `YTCR_DEVICE_NAME`, `YTCR_SCREEN_NAME`,
 `YTCR_DIAL_PORT`, `YTCR_BIND_ADDRESS`, `YTCR_AUDIO_DEVICE`, `YTCR_YTDL_PATH`,
 `YTCR_JS_RUNTIME`, `YTCR_COOKIES`, `YTCR_CIPHER_URL`, `YTCR_ADDON_HOST`/`_API_PORT`/
-`YTCR_RTP_PORT`, `YTCR_LOG_LEVEL`, and for the control API `YTCR_CONTROL_PORT` (off when
-unset), `YTCR_CONTROL_BIND` (default `127.0.0.1`), `YTCR_CONTROL_URL` (what is announced;
+`YTCR_RTP_PORT` (the Pi), `YTCR_LOG_LEVEL`, and for the control API `YTCR_CONTROL_PORT`
+(the Pi; off when unset), `YTCR_CONTROL_BIND` (default `127.0.0.1`), `YTCR_CONTROL_URL` (what is announced;
 derived from the bind) and `YTCR_STATE_DIR` (where `recent-playlists.json` lives; default
-the working directory, i.e. the state dir).
+the working directory, i.e. the state dir). The add-on sets `YTCR_ROUTER_INPUTS=1`
+instead of naming its streams — they are the router's inputs, with their own ports — and
+`YTCR_LEGACY_STREAMS`, the RTP-era streams for the one-time hand-over.
 
 Tests: `npm test` in `receiver/` (needs `npm install` first) — node's own runner for the
 JS, driving the real yt-cast-receiver `Player` base class over a fake mpv, and `unittest`
@@ -1281,10 +1287,10 @@ crash.
 
 [`metadata.js`](../firmware/pi-ytmusic/receiver/metadata.js) posts to the daemon's
 source-generic `POST /api/now_playing/report`
-([api-reference.md](api-reference.md#post-apinow_playingreport)), keyed by the **RTP port**
-that identifies which source this is — exactly the way the Bluetooth bridge reports. It is
-off unless an add-on host is configured, because this role must stay able to run as a pure
-RTP sender that talks to nobody.
+([api-reference.md](api-reference.md#post-apinow_playingreport)), keyed by the input's
+**`source_id`** in the add-on, and on the Pi by the **RTP port** that identifies which source
+it is — exactly the way the Bluetooth bridge reports. It is off unless an add-on host is
+configured, because the Pi must stay able to run as a pure RTP sender that talks to nobody.
 
 **The metadata does not come from the phone.** The Lounge plane carries video ids and
 positions only (a `Video` is `{id, client, context}`, and the only `thumbnail` fields in the
@@ -1327,8 +1333,8 @@ media_player.youtube_music ──HTTP──▶ receiver control API (127.0.0.1:8
 
 ### How Home Assistant finds it
 
-The receiver announces the API's URL to the router — keyed by its RTP port, exactly like
-the now-playing report — every minute, and withdraws it on shutdown; the router lists it
+The receiver announces the API's URL to the router — keyed like the now-playing report, by
+the input's `source_id` (add-on) or its RTP port (Pi) — every minute, and withdraws it on shutdown; the router lists it
 on the source as `control` with a 180 s TTL
 ([api-reference](api-reference.md#post-apicontrolreport)). The router is a **rendezvous,
 not a relay**: it never forwards a command, so it still knows nothing about YouTube, and
@@ -1338,12 +1344,13 @@ stops* — exactly when "start a playlist" needs the endpoint — and rather tha
 the persisted source config because the web UI's edit form rewrites that whole.
 
 The API has no authentication, like the router's, so in the add-on it binds
-**`127.0.0.1:8094`** (`control_port`): Home Assistant core and the router share the host.
+**`127.0.0.1`** — `8094` for the first input, `8131`-`8146` for the others: Home Assistant
+core and the router share the host.
 On the Pi it is **off** unless `setup_pi_ytmusic.py --control-port` is given, because
 there it has to listen on the LAN. It writes no credential — the worst a caller can do is
-play, skip or read the history. An RTP source must exist on the router (the admin page's
-one button) before the announcement is accepted; until then the receiver logs one warning
-and keeps trying.
+play, skip or read the history. The input (add-on) or RTP source (Pi) must exist on the
+router before the announcement is accepted; until then the receiver logs one warning and
+keeps trying.
 
 ### One player, two kinds of queue
 
@@ -1687,7 +1694,7 @@ takeover, reset, refill); the Home Assistant entity against a mocked receiver.
 
 **Not yet confirmed:**
 
-- **The control API on the real add-on**, with mpv, the RTP path and Home Assistant.
+- **The control API on the real add-on**, with mpv, the audio path into the router and Home Assistant.
 - **The signed-in library and history layouts** — parsed from the documented shape only.
 - **A phone watching a local queue**: that pause/skip from Home Assistant render correctly
   in the app, and what the app does with a track it did not queue (shown, offered for

@@ -192,6 +192,7 @@ export class Controller {
       protocol: PROTOCOL,
       name: this.#info.name ?? null,
       rtp_port: this.#info.rtpPort ?? null,
+      source_id: this.#info.sourceId ?? null,
       features: FEATURES,
       state: d.status,
       origin: d.status === 'idle' ? null : d.queue.origin,
@@ -505,9 +506,10 @@ export class Announcer {
   #timer = null;
   #lastOutcome = null;
 
-  constructor({ host, apiPort, rtpPort, url, logger = console }) {
+  /** `sourceId` names a YouTube input of the router; without it, `rtpPort` the RTP source. */
+  constructor({ host, apiPort, rtpPort = null, sourceId = null, url, logger = console }) {
     this.#endpoint = `http://${host}:${apiPort}/api/control/report`;
-    this.#body = { rtp_port: rtpPort, url, features: FEATURES, protocol: PROTOCOL };
+    this.#body = { ...(sourceId ? { source_id: sourceId } : { rtp_port: rtpPort }), url, features: FEATURES, protocol: PROTOCOL };
     this.#logger = logger;
   }
 
@@ -531,8 +533,8 @@ export class Announcer {
         this.#logger.info(`[control] announced ${this.#body.url} to the audio router`);
       }
       else if (outcome === 404) {
-        this.#logger.warn(`[control] the audio router has no RTP source on port ${this.#body.rtp_port} yet — `
-          + 'Home Assistant cannot find the control API until it does');
+        this.#logger.warn(`[control] the audio router has no ${this.#body.source_id ? `input '${this.#body.source_id}'`
+          : `RTP source on port ${this.#body.rtp_port}`} yet — Home Assistant cannot find the control API until it does`);
       }
       else {
         this.#logger.warn(`[control] could not announce to the audio router (${outcome}); retrying every minute`);

@@ -12,7 +12,6 @@ import Activity from '../activity.js';
 import FileDataStore from '../filestore.js';
 import PlayLimit from '../playlimit.js';
 import { streamId, streamsFromEnv } from '../streams.js';
-import { validateExtraStreams } from '../streamconfig.js';
 import { quietLogger } from './fakes.js';
 
 const two = [
@@ -88,24 +87,8 @@ test('one activity log for all streams, each entry saying which stream it is abo
   ], 'a burst is only merged within one stream');
 });
 
-test('the page\'s stream list is checked like run.sh would, so every saved stream starts', () => {
-  const primary = { name: 'Musik (Home Assistant)', rtpPort: 46002 };
-  assert.deepEqual(validateExtraStreams([ { name: ' Küche ', rtp_port: '' }, { name: 'Bad', rtp_port: 46010 } ], primary),
-    { ok: true, streams: [ { name: 'Küche' }, { name: 'Bad', rtp_port: 46010 } ] });
-  const refused = (list) => validateExtraStreams(list, primary).error;
-  assert.match(refused([ { name: '' } ]), /no name/);
-  assert.match(refused([ { name: 'musik (home assistant)' } ]), /used twice/);
-  assert.match(refused([ { name: 'Bad' }, { name: 'BAD!' } ]), /used twice|too close/);
-  assert.match(refused([ { name: 'Main' } ]), /too close/);
-  assert.match(refused([ { name: 'Bad', rtp_port: 46002 } ]), /already used/);
-  assert.match(refused([ { name: 'Bad', rtp_port: 80 } ]), /1024 to 65535/);
-  assert.match(refused(Array.from({ length: 9 }, (_, i) => ({ name: `S${i}` }))), /at most 8/);
-  assert.match(refused('nope'), /list/);
-});
-
 let server;
 let base;
-const options = { extra: [ { name: 'Küche' } ], saved: null, restarts: 0 };
 const levels = { main: { level: 80, muted: false }, kuche: { level: 30, muted: false } };
 let log;
 
@@ -129,12 +112,6 @@ before(async () => {
   });
   server = startAdmin({ port, bind: '127.0.0.1', router: { host: '127.0.0.1', apiPort: 1 },
     jar: { file: path.join(dir, 'cookies.txt') }, resolverDaemon: () => false, activity: log, logger: quietLogger,
-    maintenance: { async restartAddon() { options.restarts += 1; } },
-    streamOptions: {
-      available: true,
-      async extraStreams() { return options.extra; },
-      async setExtraStreams(list) { options.saved = list; options.extra = list; },
-    },
     streams: [ stream('main', 'Musik', 46002), stream('kuche', 'Küche', 46003) ] });
   await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${port}`;
@@ -177,27 +154,4 @@ test('each stream keeps its own auto-stop', async () => {
   const first = await (await fetch(`${base}/api/status`)).json();
   assert.equal(kitchen.playback_limit.max_minutes, 60);
   assert.notEqual(first.playback_limit.max_minutes, 60);
-});
-
-test('the page reads the extra streams from the add-on options, and saving restarts the add-on', async () => {
-  const before = await (await fetch(`${base}/api/streams`)).json();
-  assert.equal(before.editable, true);
-  assert.deepEqual(before.primary, { name: 'Musik', rtp_port: 46002 });
-  assert.deepEqual(before.extra, [ { name: 'Küche' } ]);
-  assert.deepEqual(before.running.map((r) => r.id), [ 'main', 'kuche' ]);
-
-  const put = (extra) => fetch(`${base}/api/streams`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ extra_streams: extra }) });
-  const bad = await put([ { name: 'Musik' } ]);
-  assert.equal(bad.status, 400);
-  assert.match((await bad.json()).error, /used twice/);
-  assert.equal(options.saved, null, 'a refused list is not saved');
-
-  const ok = await put([ { name: 'Bad', rtp_port: 46010 } ]);
-  assert.equal(ok.status, 202);
-  assert.deepEqual(options.saved, [ { name: 'Bad', rtp_port: 46010 } ]);
-  await new Promise((r) => setTimeout(r, 400));
-  assert.equal(options.restarts, 1);
-  const { entries } = await (await fetch(`${base}/api/activity`)).json();
-  assert.match(entries.at(-1).text, /Streams changed/);
 });

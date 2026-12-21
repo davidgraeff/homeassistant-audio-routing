@@ -49,10 +49,18 @@ export default class MpvClient extends EventEmitter {
   #observed = new Map();
   #nextObserveId = 1;
 
-  constructor({ binary = 'mpv', args = [], socketPath, logger }) {
+  /** Extra environment for the mpv process (the router's PipeWire socket, say). */
+  #env = null;
+  /** The start in progress, so two callers (a respawn, a restart) never spawn two mpvs. */
+  #starting = null;
+  /** The pending respawn after an unexpected exit. */
+  #respawnTimer = null;
+
+  constructor({ binary = 'mpv', args = [], socketPath, env = null, logger }) {
     super();
     this.#binary = binary;
     this.#args = args;
+    this.#env = env;
     this.#socketPath = socketPath;
     this.#logger = logger;
   }
@@ -71,7 +79,16 @@ export default class MpvClient extends EventEmitter {
   }
 
   /** Spawn mpv and connect to its IPC socket. Resolves once commands can be sent. */
-  async start() {
+  start() {
+    if (!this.#starting) {
+      this.#starting = this.#start().finally(() => {
+        this.#starting = null;
+      });
+    }
+    return this.#starting;
+  }
+
+  async #start() {
     // Before anything is spawned: a second mpv on this socket would also be a
     // second client on the same PipeWire sink, and the add-on would receive both
     // mixed into one RTP stream (singleton.js). Held for the life of this object,
@@ -84,7 +101,11 @@ export default class MpvClient extends EventEmitter {
 
     const args = [`--input-ipc-server=${this.#socketPath}`, ...this.#args];
     this.#logger.info(`[mpv] spawning: ${this.#binary} ${args.join(' ')}`);
-    this.#proc = spawn(this.#binary, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(this.#binary, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...(this.#env ? { env: { ...process.env, ...this.#env } } : {}),
+    });
+    this.#proc = proc;
 
     // mpv's own diagnostics are the first place to look when playback fails
     // (yt-dlp errors surface here), so forward them into our log rather than
@@ -108,6 +129,9 @@ export default class MpvClient extends EventEmitter {
 
     this.#proc.on('exit', (code, signal) => {
       this.#logger.warn(`[mpv] exited (code=${code} signal=${signal})`);
+      if (this.#proc !== proc) {
+        return; // an mpv already replaced: its successor's socket and commands are not its own
+      }
       this.#teardownSocket();
       // Fail every in-flight command instead of leaving callers hanging.
       for (const [ , pending ] of this.#pending) {
@@ -117,7 +141,9 @@ export default class MpvClient extends EventEmitter {
       if (!this.#shuttingDown) {
         // A dead player must not take the cast receiver down with it: the phone
         // stays connected and the next command has to find a working mpv.
-        setTimeout(() => {
+        clearTimeout(this.#respawnTimer);
+        this.#respawnTimer = setTimeout(() => {
+          this.#respawnTimer = null;
           if (!this.#shuttingDown) {
             this.start().catch((e) => this.#logger.error(`[mpv] respawn failed: ${e.message}`));
           }
@@ -130,6 +156,57 @@ export default class MpvClient extends EventEmitter {
     // A respawned mpv is a fresh process: anything observed before it died has to
     // be asked for again, or the metadata reporter goes silent after one crash.
     this.#replayObservations();
+    // Every start, the first and each respawn: what `restart()` waits for.
+    this.emit('ready');
+  }
+
+  /**
+   * Replace the running mpv with a fresh one, and resolve once it takes commands. For
+   * an mpv whose audio output is gone for good: one that lost the router's PipeWire
+   * keeps failing to reconnect to it (measured 2026-12-21: "Host is down" on every
+   * song after the server came back), while a fresh process connects at once. What
+   * it was playing is the caller's to restore (`MpvPlayer.reattach`).
+   */
+  async restart({ timeoutMs = 15_000 } = {}) {
+    if (this.#shuttingDown) {
+      return;
+    }
+    // A start in progress (a respawn connecting) finishes first; killing it half-way
+    // would leave its connection to a socket the next mpv binds.
+    await this.#starting?.catch(() => {});
+    const proc = this.#proc;
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+      // Already dead: start now instead of the pending respawn, never both.
+      clearTimeout(this.#respawnTimer);
+      this.#respawnTimer = null;
+      await this.start();
+      return;
+    }
+    const ready = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.off('ready', onReady);
+        reject(new Error(`mpv did not come back within ${timeoutMs} ms`));
+      }, timeoutMs);
+      const onReady = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      this.once('ready', onReady);
+    });
+    this.#logger.info('[mpv] restarting');
+    proc.kill('SIGTERM');
+    // An mpv stuck on a dead connection may not act on SIGTERM.
+    const kill = setTimeout(() => {
+      if (proc.exitCode === null) {
+        proc.kill('SIGKILL');
+      }
+    }, 3000);
+    try {
+      await ready;
+    }
+    finally {
+      clearTimeout(kill);
+    }
   }
 
   /**
@@ -321,12 +398,23 @@ export default class MpvClient extends EventEmitter {
     }
   }
 
-  /** Stop mpv for good (no respawn). */
+  /** Stop mpv for good (no respawn), and wait until it has exited. */
   async stop() {
     this.#shuttingDown = true;
+    clearTimeout(this.#respawnTimer);
+    this.#respawnTimer = null;
     this.#teardownSocket();
-    if (this.#proc && this.#proc.exitCode === null) {
-      this.#proc.kill('SIGTERM');
+    const proc = this.#proc;
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      const exited = new Promise((resolve) => { proc.once('exit', resolve); });
+      proc.kill('SIGTERM');
+      // An mpv stuck on a dead PipeWire connection may not act on SIGTERM; a successor
+      // (a renamed input) binds the same IPC path right after this.
+      const within = (ms) => Promise.race([ exited.then(() => true), new Promise((r) => { setTimeout(() => r(false), ms).unref?.(); }) ]);
+      if (!(await within(3000))) {
+        proc.kill('SIGKILL');
+        await within(2000);
+      }
     }
     // Only if the path is ours. A start() that was refused — because another mpv
     // holds the lock or the socket — must not delete the *healthy* instance's

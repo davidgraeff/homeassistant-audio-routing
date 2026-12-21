@@ -44,6 +44,8 @@ function emptyTrack() {
 
 export default class MetadataReporter {
   #url;
+  /** Which router source the reports are about: `{source_id}` or `{rtp_port}`. */
+  #key;
   #rtpPort;
   #logger;
   #timer = null;
@@ -53,9 +55,14 @@ export default class MetadataReporter {
   #track = emptyTrack();
   #mpv = null;
 
-  constructor({ host, apiPort = DEFAULT_API_PORT, rtpPort, logger = console }) {
+  /**
+   * `sourceId`: a YouTube input of the router (it plays into the router's graph and has
+   * no RTP port). Otherwise `rtpPort`, the port this receiver's RTP stream goes to.
+   */
+  constructor({ host, apiPort = DEFAULT_API_PORT, rtpPort = null, sourceId = null, logger = console }) {
     this.#url = `http://${host}:${apiPort}/api/now_playing/report`;
     this.#rtpPort = rtpPort;
+    this.#key = sourceId ? { source_id: sourceId } : { rtp_port: rtpPort };
     this.#logger = logger;
   }
 
@@ -198,7 +205,7 @@ export default class MetadataReporter {
     // An empty body is how the add-on is told to clear the entry, so it must not
     // be dropped as "nothing to say".
     const isClear = Object.keys(body).length === 0;
-    const payload = JSON.stringify({ rtp_port: this.#rtpPort, ...body });
+    const payload = JSON.stringify({ ...this.#key, ...body });
     if (dedupe && !isClear && payload === this.#lastSent) {
       return;
     }
@@ -217,7 +224,8 @@ export default class MetadataReporter {
         // (yet). Log it and let the next change retry.
         this.#logger.warn(
           `[metadata] add-on returned ${res.status}` +
-          (res.status === 404 ? ` — is an RTP source configured on port ${this.#rtpPort}?` : ''));
+          (res.status === 404 ? (this.#key.source_id ? ` — the router has no input '${this.#key.source_id}'`
+            : ` — is an RTP source configured on port ${this.#rtpPort}?`) : ''));
         this.#lastSent = null;
       }
     }

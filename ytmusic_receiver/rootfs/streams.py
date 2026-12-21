@@ -1,11 +1,12 @@
-"""The add-on's streams, from its options (used by run.sh).
+"""The streams this add-on ran before its inputs moved to the audio router (run.sh).
 
-The first stream comes from the top-level options (device_name, rtp_port, dial_port,
-control_port), as it always did. Each `extra_streams` entry adds one more cast target:
-a name, and optionally the RTP port the router receives it on. Its sink, DIAL port and
-control port are derived, so the options stay two fields per stream.
+Only read once now: the receiver hands these over to the router the first time it runs
+without an inputs.json (receiver/routerinputs.js `handOver`) — the router keeps each RTP
+source's id, label and routing as a YouTube Music input. The first stream comes from the
+top-level options (device_name, rtp_port, dial_port, control_port); `extra_streams`
+entries, where an older options.json still has them, add one more each.
 
-    streams.py json NAME RTP_PORT DIAL_PORT CONTROL_PORT   the list, as JSON (YTCR_STREAMS)
+    streams.py json NAME RTP_PORT DIAL_PORT CONTROL_PORT   the list, as JSON (YTCR_LEGACY_STREAMS)
     streams.py sinks JSON       "sink<TAB>rtp port<TAB>name" per stream
     streams.py describe JSON    one log line per stream
 """

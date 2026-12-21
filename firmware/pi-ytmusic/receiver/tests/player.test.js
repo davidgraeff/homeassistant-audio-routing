@@ -266,3 +266,41 @@ test('a phone choosing something starts the auto-stop count again; a bare queue 
   await player.queue.updateByMessage({ name: 'setPlaylist', payload: payload(null) }, null);
   assert.equal(limit.resets, 2, 'somebody cast a list');
 });
+
+test('after mpv is replaced, the song goes on where it was, paused if it was, at the same volume', async () => {
+  await player.playLocal({ playlistId: 'PLroad' });
+  await settle();
+  await player.setVolume({ level: 40, muted: false });
+  mpv.props['time-pos'] = 42.7;
+  assert.equal(await player.reattach('the router restarted'), true);
+  assert.equal(mpv.restarts, 1);
+  assert.match(mpv.loaded.at(-1), /vid00000001/);
+  assert.match(mpv.loadOptions.at(-1), /start=42/);
+  assert.equal(mpv.props.volume, 40);
+
+  await player.pause();
+  await player.reattach('again');
+  assert.equal(mpv.restarts, 2);
+  assert.match(mpv.loadOptions.at(-1), /pause=yes/, 'a paused song is loaded paused');
+});
+
+test('an idle player is only restarted, nothing is loaded', async () => {
+  assert.equal(await player.reattach('the router restarted'), false);
+  assert.equal(mpv.restarts, 1);
+  assert.equal(mpv.loaded.length, 0);
+});
+
+test('a skip during the restart wins: the new song plays from its start, not the old one', async () => {
+  await player.playLocal({ playlistId: 'PLroad' });
+  await settle();
+  mpv.props['time-pos'] = 30;
+  const restart = mpv.restart.bind(mpv);
+  mpv.restart = async () => {
+    await restart();
+    await player.next();
+    await settle();
+  };
+  await player.reattach('the router restarted');
+  assert.match(mpv.loaded.at(-1), /vid00000002/);
+  assert.doesNotMatch(mpv.loadOptions.at(-1), /start=/, 'from its start');
+});

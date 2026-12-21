@@ -1,14 +1,20 @@
 # YouTube Music Cast Receiver (add-on)
 
-Makes the **Cast button in the YouTube Music app** target the
-[PipeWire Audio Router](../pipewire_audio_router/README.md), by running a DIAL + Lounge
-receiver next to it and feeding its audio in as an RTP source.
+Plays the **YouTube Music inputs** of the
+[PipeWire Audio Router](../pipewire_audio_router/README.md): each input is a device in the
+YouTube Music app's cast list, and its audio goes straight into the router's own PipeWire
+graph — no RTP, no second PipeWire.
 
 ```
-YouTube Music app --DIAL/Lounge--> node /app/index.js
-    --JSON IPC--> mpv --> ytm-out (module-rtp-sink)
-    --UDP/RTP:46002--> audio router --> routing matrix --> speakers
+YouTube Music app --DIAL/Lounge--> node /app/index.js (one cast target per input)
+    --JSON IPC--> mpv --PipeWire socket in /share--> youtube-in-<id> (the router's node)
+    --> routing matrix --> speakers
 ```
+
+**Inputs are configured on the router**, like its Spotify devices: on its Sources page,
+*+ YouTube Music* adds one with a name (what the app lists) and an auto-stop. This add-on
+reads the router's list every few seconds and starts, renames and stops cast targets to
+match, without a restart. Its own page is diagnostics, the YouTube account and repairs.
 
 **Installable in one click from this repository's store — and deliberately no further than
 that.** It depends on unofficial protocols and on `yt-dlp` keeping pace with YouTube, it plays
@@ -28,18 +34,17 @@ building, because Docker cannot `COPY` from outside its build context.
 Install it from the add-on store, start it, and open its panel. Everything else is on that
 page:
 
-1. **Audio route** — one button creates the RTP source this receiver sends to on the
-   [audio router](../pipewire_audio_router/README.md) (`port 46002`, `rate 48000`,
-   `ignore_ssrc true`), or corrects those settings on a source that already exists. Without
-   it the audio has nowhere to go and metadata reports come back `404`. Where it *plays* is
-   still yours to choose, in the router's own Routing page.
+1. **Audio route** — whether the router answers, whether its PipeWire socket is there to
+   play into, and which inputs it lists. Inputs are added on the router's Sources page
+   (*+ YouTube Music*); where each one *plays* is chosen on the router's Routing page.
 2. **YouTube account** — upload a `cookies.txt`; the page tells you whether it can
    authenticate *before* storing it, and *Test playback* proves it resolves a real video with
    this box's own yt-dlp. The page also spells out how to export one with yt-dlp, including
    the part that actually matters: use a browser profile you then abandon.
-3. **Playback** — the auto-stop: the most the receiver plays without a break before it stops
-   by itself, default **3 hours** (`0` never stops). The song playing then still finishes; a
-   pause of 10 minutes, or starting something yourself, starts the count again.
+3. **Playback** — the auto-stop, read-only here: the most the receiver plays without a break
+   before it stops by itself, default **3 hours** (`0` never stops). The song playing then
+   still finishes; a pause of 10 minutes, or starting something yourself, starts the count
+   again. It is set per input on the router's Sources page.
 
 With no jar the receiver resolves anonymously — no Premium, no ad-free playback, and YouTube
 stops answering before long. The jar is a live, rotating credential rather than a config
@@ -70,69 +75,68 @@ cannot disagree about what a valid jar is.
 
 | Option | Default | What |
 |---|---|---|
-| `device_name` | `Musik (Home Assistant)` | Name shown in the app's Cast menu |
-| `rtp_host` / `rtp_port` | `127.0.0.1` / `46002` | Where the audio is sent. Loopback when the router runs on this host. Not 46000/46001 — those belong to the Bluetooth bridge and the Pi receiver |
-| `dial_port` | `8098` | DIAL/SSDP HTTP port. Not 8099 — that is the audio router's |
 | `cipher_url` | *(empty)* | yt-cipher server that solves YouTube's JS challenges off-box. Empty (or `none`) solves locally, which is faster now: 15-58 ms in the resident worker against four WAN round trips. **Note:** an option with a default in `config.yaml` cannot be cleared from the UI — Supervisor re-applies the default when the key is absent — which is why this one has none |
-| `bind_address` | *(auto)* | Pin the DIAL server to one local IP; only needed on a multi-homed host, where answering SSDP on the wrong address makes senders silently drop the device |
-| `report_metadata` | `true` | Report now-playing (title/artist/album/artwork/position) to the router's API |
-| `control_port` | `8094` | The control API Home Assistant drives playback through — on `127.0.0.1` only, see below. Not 8096 (Jellyfin) or 8095 (Music Assistant) |
+| `pot_provider_url` | *(empty)* | A bgutil PO-token provider, only if YouTube starts demanding PO tokens |
+| `bind_address` | *(auto)* | Pin the DIAL servers to one local IP; only needed on a multi-homed host, where answering SSDP on the wrong address makes senders silently drop the device |
 | `audio_cache_mb` | `1024` | Played songs kept on disk (`/data/audio-cache`), so a song heard before starts from a file; least recently played go first. `0` turns it off. Not included in backups |
 | `log_level` | `info` | |
-| `extra_streams` | *(none)* | More cast targets, each `{name, rtp_port}` (the port is optional). Easiest edited on the admin page; see below |
 
-### Several streams
+Names, auto-stop and the number of cast targets are the router's (its Sources page);
+ports are this add-on's own business. The former options of the RTP version are still
+accepted, so a saved value does no harm; `device_name`, `rtp_port`, `dial_port` and
+`control_port` are read once, for the hand-over below, and `rtp_host` and
+`report_metadata` not at all.
 
-Each `extra_streams` entry is one more device in the YouTube Music app's cast list, under
-its `name`, and one more RTP source on the router. Each plays its own songs, so different
-phones (or Home Assistant) can play different music on different speakers at once; route
-each source wherever it should play, as with the first one. What is about YouTube rather
-than about one cast is shared: the resolver, the audio cache (a song cached by one stream
-starts from the file on every other), the cookie jar and yt-dlp updates.
+### Inputs, and the move from RTP
 
-**On the admin page** (the add-on's sidebar panel), the Streams section lists them: add
-one, rename it, give it a port or leave the port empty, remove it, then **Save and
-restart**. The list is stored in the add-on's options, so the Configuration tab shows the
-same thing and can edit it too:
+Each input is one device in the YouTube Music app's cast list, under its name. Each plays
+its own songs, so different phones (or Home Assistant) can play different music on
+different speakers at once. What is about YouTube rather than about one cast is shared:
+the resolver, the audio cache (a song cached by one input starts from the file on every
+other), the cookie jar and yt-dlp updates.
 
-```yaml
-extra_streams:
-  - name: Küche
-  - name: Bad
-    rtp_port: 46010
-```
-
-Applying a change restarts the add-on, which stops whatever plays: each stream's PipeWire
-sink is created when the add-on starts.
-
-- **Ports:** an entry without `rtp_port` gets the next free one above every stream's
-  (46003, 46004 …). Its DIAL server listens on 8111-8118 and its control API on
-  127.0.0.1:8131-8138, by position in the list. At most 8 extras.
-- **The router source:** created by the add-on when an extra stream starts, labelled with
-  the stream's name, and removed when the stream is removed on the admin page. Home
-  Assistant gets a media player for it like the first one's. The buttons at the top of
-  the admin page pick which stream the page shows.
-- **What is per stream:** its Lounge screens (`/data/state/streams/<id>/lounge.json`), its
-  auto-stop, its volume and its now-playing. The activity list shows every stream, each
-  line labelled with the stream it is about.
-- **Limits:** a phone casts to one device at a time, so two streams playing at once need
-  two phones, or one started from Home Assistant. Two streams playing songs that are not
+- **Adding, renaming, removing:** on the router's Sources page. A new input shows up in
+  the app's cast list within a few seconds. A renamed one restarts its cast target, so
+  the phone sees the new name: its song stops, the phone has to cast again, and its
+  auto-stop count starts over. The other inputs go on playing. An input that will not
+  start is retried every 30 s and says why in the activity list.
+- **How many:** at most 17, one per DIAL port in the pools below.
+- **Ports:** the first input has DIAL `8098` and its control API on `127.0.0.1:8094`, the
+  others DIAL 8111-8126 and control 8131-8146, kept per input in `/data/state/inputs.json`.
+- **What is per input:** its Lounge screens (`/data/state/streams/<id>/lounge.json`), its
+  auto-stop counter, its volume and its now-playing. The activity list shows every input,
+  each line labelled with the one it is about; the buttons at the top of the page pick
+  which one the page shows.
+- **When the router restarts:** a song keeps going silently while the router's PipeWire
+  is away, and once it is back each player restarts and goes on where the song had got
+  to (`receiver/routeraudio.js`). Nothing is skipped.
+- **The move from RTP, once:** on an install that ran the RTP version, the first start
+  of this version hands the stream(s) it used to send over RTP to the router
+  (`POST /api/youtube/adopt`): the router turns the RTP source into a YouTube Music input
+  with the same id and label, and its routing links and music-group presets move along. A
+  stream the router has no RTP source for (or whose port a Bluetooth bridge sends to)
+  becomes a new input instead; a hand-over the router cannot take yet is tried again every
+  few seconds. A fresh install starts with no input. The first stream keeps its state, so the phone still
+  knows the device, and Home Assistant moves its media player to the new input — same
+  entity id. Former `extra_streams` are not carried over (the Supervisor drops options the
+  schema no longer has): add them again on the router.
+- **Limits:** a phone casts to one device at a time, so two inputs playing at once need
+  two phones, or one started from Home Assistant. Two inputs playing songs that are not
   cached mean twice the YouTube requests on one account, which makes the "confirm you're
   not a bot" check more likely.
-- **Clashes:** a name already used, or an RTP port already taken, skips the entry (the log
-  says so). The first stream keeps its state and pairing where it always was.
 
 `host_network: true` is required twice over: DIAL discovery is SSDP multicast, so the phone
-can only find the receiver if it shares the host's LAN interface, and the RTP target is the
-router add-on on the same host. `SYS_NICE` lets PipeWire raise its data loop to `SCHED_FIFO`
-so a resolve cannot starve playback. The ingress panel is for setup, not playback — that is
+can only find the receiver if it shares the host's LAN interface, and the router's API is on
+the same host's loopback. `/share` is mapped read-only for the router's PipeWire socket.
+`SYS_NICE` lets each player's PipeWire client raise its data thread to `SCHED_FIFO` so a
+resolve cannot starve playback. The ingress panel is for setup, not playback — that is
 the phone's app, or Home Assistant (below).
 
 ## Control from Home Assistant
 
 With the [PipeWire Audio Router integration](../custom_components/pipewire_audio_router/README.md)
-installed, this receiver appears as **`media_player.youtube_music`** (named after its RTP
-source on the router): play, pause, stop, next, previous, seek, the current song with
+installed, each input appears as a media player named after it — **`media_player.youtube_music`**
+for an input called *YouTube Music*: play, pause, stop, next, previous, seek, the current song with
 artist, album and art, the next entries of the queue, and a media browser with the
 queue, the lists **recently played here**, and the account's library and history.
 `play_media` starts any of those **without a phone**:
@@ -146,10 +150,9 @@ data:
   media_content_type: playlist
 ```
 
-Nothing to configure: the receiver serves its control API on `127.0.0.1:8094` and
-announces it to the router once a minute; the integration finds it there. The router
-needs this receiver's RTP source (the panel's first button) before it accepts the
-announcement. A phone that is casting stays in charge of its own queue and sees every
+Nothing to configure: each input's control API listens on loopback (`8094` for the first,
+`8131`-`8146` for the others) and is announced to the router once a minute; the
+integration finds it there. A phone that is casting stays in charge of its own queue and sees every
 pause or skip made from Home Assistant; starting something from Home Assistant takes over
 from it, the way a second phone casting would. Without a cookie jar, *recently played*
 still works and public playlists still start; the library and history need the jar.
@@ -168,12 +171,12 @@ curl -s 127.0.0.1:8099/api/sources | python3 -c 'import json,sys; [print(s["labe
 
 ## What runs inside
 
-[`rootfs/run.sh`](rootfs/run.sh) generates the `ytm-out` RTP sink from the options (a static
-drop-in cannot know the configured host/port), starts a private D-Bus + `pipewire` +
-`wireplumber`, refreshes `yt-dlp`/`yt-dlp-ejs`/`yt-dlp-remote-cipher` in the background (the
-image bakes them in, but YouTube breaks extractors on its own schedule), and `exec`s node so
-it becomes PID 1 and gets Supervisor's `SIGTERM` directly — its own handler stops the cast
-session and mpv cleanly.
+[`rootfs/run.sh`](rootfs/run.sh) refreshes `yt-dlp`/`yt-dlp-ejs`/`yt-dlp-remote-cipher` before
+the receiver starts (the image bakes them in, but YouTube breaks extractors on its own
+schedule), passes the streams of before for the one-time hand-over, and `exec`s node so it
+becomes PID 1 and gets Supervisor's `SIGTERM` directly — its own handler stops the cast
+sessions and the players cleanly. There is no PipeWire, WirePlumber or D-Bus of its own any
+more: each player is a client of the router's PipeWire (`PIPEWIRE_REMOTE`).
 
 The JS runtime here is **node 22** (Ubuntu 26.04's), which yt-dlp accepts and which is ~4×
 faster at the `n` challenge than quickjs; quickjs is installed as a fallback only, and is

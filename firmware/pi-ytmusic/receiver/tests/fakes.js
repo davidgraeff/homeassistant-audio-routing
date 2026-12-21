@@ -13,6 +13,16 @@ export class FakeMpv extends EventEmitter {
   /** How many of the next opens fail, as googlevideo's intermittent 503 makes them. */
   failOpens = 0;
   props = { volume: 100, mute: false, 'time-pos': 12.5, duration: 200 };
+  /** The per-file options of each `loadfile` (`start=…`, …). */
+  loadOptions = [];
+  restarts = 0;
+
+  /** A fresh mpv: nothing loaded, the volume back at its start value. */
+  async restart() {
+    this.restarts += 1;
+    this.playing = false;
+    this.props = { ...this.props, volume: 100, mute: false };
+  }
 
   async command(name, ...args) {
     settle.activity += 1;
@@ -21,6 +31,7 @@ export class FakeMpv extends EventEmitter {
         this.emit('end-file', { reason: 'stop' });
       }
       this.loaded.push(args[0]);
+      this.loadOptions.push(String(args.at(-1) ?? ''));
       if (this.failOpens > 0) {
         // A file mpv cannot open: an error end-file, and no file-loaded.
         this.failOpens -= 1;

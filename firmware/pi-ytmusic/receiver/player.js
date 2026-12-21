@@ -241,7 +241,8 @@ export default class MpvPlayer extends Player {
     await this.stop();
   }
 
-  async doPlay(video, position) {
+  /** `paused`: load the song paused (`reattach` of a paused song) instead of playing it. */
+  async doPlay(video, position, { paused = false } = {}) {
     // Timed in three parts, because "20 s until I could hear music" is otherwise
     // unattributable: the resolve is logged by resolver.js, but everything after it —
     // mpv opening the URL, demuxing from a mid-stream position, filling `--audio-buffer`
@@ -338,7 +339,7 @@ export default class MpvPlayer extends Player {
     // mpv 0.40, which is what shipped here: every track failed to load while the
     // cast session itself worked perfectly. `-1` means "no explicit index".
     // The 4-argument form is retried for older mpv builds, so this works either way.
-    const options = [ 'pause=no' ];
+    const options = [ paused ? 'pause=yes' : 'pause=no' ];
     if (position > 0) {
       options.push(`start=${position}`);
     }
@@ -1090,6 +1091,46 @@ export default class MpvPlayer extends Player {
       queue,
       error: this.#lastError,
     };
+  }
+
+  /**
+   * Put back what was playing after mpv is replaced by a fresh process
+   * (`MpvClient.restart`): the song at the position it had reached, paused if it was,
+   * and the volume. For an mpv that lost its audio output for good — the audio router
+   * restarting its PipeWire, which an mpv already connected to it never recovers from.
+   * `reason` goes into the activity list. Resolves to whether a song was put back.
+   */
+  async reattach(reason) {
+    const sleep = (ms) => new Promise((r) => { setTimeout(r, ms).unref?.(); });
+    // A song that is loading right now finishes first: its loadfile would be refused by the
+    // mpv going away, and that refusal would be reported as the song failing.
+    for (let waited = 0; this.#loading > 0 && waited < 5000; waited += 100) {
+      await sleep(100);
+    }
+    const before = this.queue.current ?? null;
+    const status = this.status;
+    const active = !!before && [ PLAYER_STATUSES.PLAYING, PLAYER_STATUSES.PAUSED, PLAYER_STATUSES.LOADING ].includes(status);
+    // From the old mpv, which may be stuck on its dead connection: bounded, and the start
+    // of the song is a better answer than none.
+    const position = active
+      ? await Promise.race([ this.doGetPosition().catch(() => 0), sleep(1500).then(() => 0) ])
+      : 0;
+    await this.#mpv.restart();
+    await this.doSetVolume(this.#volume).catch(() => false);
+    // What is current *now*: a skip during the restart wins over what was playing before it.
+    const video = this.queue.current ?? null;
+    const still = this.status;
+    if (!video || ![ PLAYER_STATUSES.PLAYING, PLAYER_STATUSES.PAUSED, PLAYER_STATUSES.LOADING ].includes(still)) {
+      this.#activity.info('Player restarted', { detail: reason });
+      return false;
+    }
+    const same = before && video.id === before.id;
+    const at = same ? Math.max(0, Math.floor(position)) : 0;
+    // Loaded paused, not paused once it plays: no blip of sound from a paused song.
+    await this.doPlay(video, at, { paused: still === PLAYER_STATUSES.PAUSED });
+    this.#activity.warn(`Player restarted — ${this.#label(video.id)} goes on at ${at} s`,
+      { detail: reason, videoId: video.id });
+    return true;
   }
 
   async doPause() {

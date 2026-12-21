@@ -2,8 +2,8 @@ name: YouTube Music Cast Receiver
 version: "0.1.0"
 slug: ytmusic_receiver
 description: >-
-  Makes the Cast button in the YouTube Music app target the PipeWire Audio Router,
-  by running a DIAL + Lounge receiver and feeding its audio in as an RTP source.
+  Plays the YouTube Music inputs of the PipeWire Audio Router: each one a cast target
+  in the YouTube Music app, playing straight into the router's audio graph.
 url: "https://github.com/davidgraeff/homeassistant-audio-routing"
 # Installable from THIS repository's store and deliberately no further: it depends on
 # unofficial protocols and on yt-dlp keeping up with YouTube, it plays from the owner's
@@ -30,21 +30,22 @@ boot: auto
 # Required, and for two independent reasons:
 #   * DIAL discovery is SSDP multicast on 239.255.255.250:1900 — the phone can
 #     only find this receiver if it shares the host's LAN interface.
-#   * The RTP audio goes to the audio-router add-on, which also runs with host
-#     networking; on the same host that is loopback (127.0.0.1) and free.
+#   * The audio router's API (the inputs, now-playing, the control announcement) is
+#     on this host's loopback, since that add-on runs with host networking too.
 host_network: true
-# SYS_NICE lets PipeWire's realtime module raise its data loop to SCHED_FIFO
-# directly, so a resolve (or anything else on the host) cannot starve playback.
-# No IPC_LOCK: unlike the router, nothing here mlocks the audio path.
+# /share holds the audio router's PipeWire socket (its run.sh), which each input's
+# player connects to. Read-only: connecting to a socket needs no write access.
+map:
+  - type: share
+    read_only: true
+# SYS_NICE lets each player's PipeWire client raise its data thread to SCHED_FIFO,
+# so a resolve (or anything else on the host) cannot starve playback.
 privileged:
   - SYS_NICE
 # Ingress, for the setup page — NOT a remote control. Playback is driven by the phone's
 # YouTube Music app, or by Home Assistant's media_player through the control API below
-# (`control_port`); the page does the two things outside both which decide whether
-# anything is audible at all: the RTP source on the router, and the cookie jar.
-# Both used to be workstation errands (the router's own UI, push_cookies.py over ssh
-# + docker exec), which is exactly what kept this add-on from being installable in
-# one click.
+# the page is diagnostics, the cookie jar and the repairs. The inputs themselves are
+# configured on the audio router's Sources page.
 #
 # `ingress_port` must equal the port receiver/admin.js listens on (run.sh exports
 # YTCR_ADMIN_PORT=8097): host networking means Supervisor proxies ingress straight to
@@ -57,10 +58,6 @@ panel_title: YouTube Music
 # /addons/self/restart, which the default role allows. Nothing else uses it.
 hassio_api: true
 options:
-  device_name: "Musik (Home Assistant)"
-  rtp_host: "127.0.0.1"
-  rtp_port: 46002
-  dial_port: 8098
   # NO `cipher_url` default, on purpose — twice over.
   #
   # 1. A key listed here is a *default*, and Supervisor re-applies it whenever the key
@@ -72,22 +69,9 @@ options:
   #    challenges locally in 15-58 ms; the remote server needs four WAN round trips
   #    (one per challenge), takes 3.4-4.6 s, and has been observed returning a wrong
   #    `n` and an nginx 504. Set it only if the local path is unavailable.
-  report_metadata: true
-  control_port: 8094
   audio_cache_mb: 1024
   log_level: info
-  extra_streams: []
 schema:
-  # Name shown in the YouTube Music app's Cast menu.
-  device_name: str
-  # Where the RTP audio is sent: the audio-router add-on. Loopback when both run
-  # on this host. The router needs a matching RTP source on `rtp_port`.
-  rtp_host: str
-  # Deliberately NOT 46000/46001: those belong to the Bluetooth bridge and the
-  # Raspberry Pi receiver, which keep running independently.
-  rtp_port: int(1024,65535)
-  # DIAL/SSDP HTTP port. Not 8099 — that is the audio router's own port.
-  dial_port: int(1024,65535)
   # yt-cipher server that solves YouTube's JS challenges off-box. Leave empty (or set
   # `none`) to solve locally, which is the default and the faster path now that a
   # resident node holds the solver: 15-58 ms locally against four WAN round trips.
@@ -104,21 +88,22 @@ schema:
   # on a multi-homed host, where answering SSDP on the wrong address makes senders
   # silently drop the device.
   bind_address: str?
-  # Report now-playing (title/artwork/position) to the audio router's API.
-  report_metadata: bool
-  # The control API Home Assistant drives playback through (play/pause/skip, start a
-  # playlist, browse) — announced to the audio router, which is how the integration finds
-  # it. Loopback only: Home Assistant and the router are on this host, and the API has no
-  # authentication. Not 8096 (Jellyfin's default) nor 8095 (Music Assistant's).
-  control_port: int(1024,65535)
   # Played songs kept on disk in /data/audio-cache, so a song heard before starts from a
   # file instead of YouTube; the least recently played go first past this size. 0 turns
   # it off. Excluded from backups (below): it is a cache, refilled by playing.
   audio_cache_mb: int(0,100000)
   log_level: list(debug|info|warn|error)
-  extra_streams:
-    - name: str
-      rtp_port: port?
+  # The first stream as this add-on ran it before its inputs moved to the audio router.
+  # Optional and without defaults, so they no longer show; kept in the schema only so a
+  # saved value survives the update and is handed over to the router once
+  # (receiver/routerinputs.js `handOver`). Changing them has no effect. Former
+  # `extra_streams` are not kept: the Supervisor drops keys the schema no longer has.
+  device_name: str?
+  rtp_host: str?
+  rtp_port: port?
+  dial_port: port?
+  control_port: port?
+  report_metadata: bool?
 # The audio cache is gigabytes of re-downloadable songs; a backup of it would only be big.
 backup_exclude:
   - "audio-cache"

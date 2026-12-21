@@ -44,7 +44,8 @@ import { sendScreenSecrets } from './screensecret.js';
 import { AlreadyRunningError } from './singleton.js';
 import FileDataStore from './filestore.js';
 import { streamsFromEnv } from './streams.js';
-import { AddonOptions } from './streamconfig.js';
+import { DIAL_PORTS, InputMap, RouterInputs, handOver } from './routerinputs.js';
+import { watchRouterSocket } from './routeraudio.js';
 
 /** Interfaces that must never be advertised over DIAL. */
 const IGNORED_IFACE = /^(lo|docker|veth|br-|virbr|tailscale|zt|wg)/;
@@ -85,7 +86,13 @@ function pickBindAddress(logger) {
   return candidates[0].address;
 }
 
-function buildMpvArgs(audioDevice) {
+/**
+ * `router`: this mpv plays straight into the audio router's PipeWire (an input of the
+ * router, routerinputs.js), under a node name the router knows to leave out of its
+ * source list, and keeps a song going silently while that PipeWire is away instead of
+ * failing it (routeraudio.js restarts the player when it is back).
+ */
+function buildMpvArgs(audioDevice, { router = null } = {}) {
   const args = [
     '--idle=yes',
     '--no-video',
@@ -132,6 +139,9 @@ function buildMpvArgs(audioDevice) {
     // rest is player.js's retry, which falls back to the audio cache's copy.
     '--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_http_error=5xx,reconnect_delay_max=2',
   ];
+  if (router) {
+    args.push(`--audio-client-name=youtube-play-${router.id}`, '--audio-fallback-to-null=yes');
+  }
   if (process.env.YTCR_YTDL_PATH) {
     args.push(`--script-opts=ytdl_hook-ytdl_path=${process.env.YTCR_YTDL_PATH}`);
   }
@@ -258,10 +268,20 @@ async function startStream(stream, shared) {
   const activity = activityLog.forStream(stream.id);
   const tag = shared.streamCount > 1 ? `[${stream.id}] ` : '';
 
+  // An input of the audio router plays through the router's own PipeWire socket, and is
+  // not moved to another sink when its node goes away (`node.dont-reconnect`): in the
+  // router's graph a default sink can be some speaker group. NOT `node.dont-fallback`:
+  // WirePlumber 0.5 misses the named target on a new stream's first pass and, with that
+  // set, destroys the stream (measured 2026-12-21: "defined target not found", the song
+  // ending at once); without it a later pass links the target. That a node is there
+  // before a player connects is the receiver's to ensure (`waitForNodes`).
+  const toRouter = stream.sourceId ? { id: stream.sourceId } : null;
   const mpv = new MpvClient({
     binary: process.env.YTCR_MPV_BINARY || 'mpv',
-    args: buildMpvArgs(stream.audioDevice),
+    args: buildMpvArgs(stream.audioDevice, { router: toRouter }),
     socketPath: stream.mpvSocket,
+    env: toRouter && shared.routerSocket
+      ? { PIPEWIRE_REMOTE: shared.routerSocket, PIPEWIRE_PROPS: '{ node.dont-reconnect = true }' } : null,
     logger: console, // upgraded to the receiver's logger before start()
   });
   mpvClients.push(mpv);
@@ -273,12 +293,16 @@ async function startStream(stream, shared) {
   // option). Unset means on, which is what the Pi's unit relies on. The router keys
   // the reports by RTP port, so each stream's reach its own source.
   const metadata = addonHost && process.env.YTCR_REPORT_METADATA !== 'false'
-    ? new MetadataReporter({ host: addonHost, apiPort: ROUTER_API_PORT, rtpPort: stream.rtpPort, logger: console })
+    ? new MetadataReporter({ host: addonHost, apiPort: ROUTER_API_PORT, rtpPort: stream.rtpPort, sourceId: stream.sourceId, logger: console })
     : null;
 
   // The auto-stop (playlimit.js): its limit is set on the admin page and kept in the
   // stream's state directory, so it survives restarts and each stream has its own.
   const playLimit = new PlayLimit({ file: path.join(stream.stateDir, 'settings.json'), logger: console }).load();
+  // An input of the router has its auto-stop set there.
+  if (Number.isInteger(stream.maxMinutes) && playLimit.describe().max_minutes !== stream.maxMinutes) {
+    playLimit.setMaxMinutes(stream.maxMinutes);
+  }
 
   // The connected remotes' apps (`android.m-phone-…`, `web`…), for the volume step: a
   // small change counts as a button press only while every remote is a phone app.
@@ -364,7 +388,18 @@ async function startStream(stream, shared) {
     receiver.logger.error(`[ytcr] ${tag}receiver error:`, error);
   });
 
-  await mpv.start();
+  try {
+    await mpv.start();
+  }
+  catch (e) {
+    // Nothing else holds this mpv yet: stop it, or it keeps its socket and lock.
+    await mpv.stop().catch(() => {});
+    const i = mpvClients.indexOf(mpv);
+    if (i >= 0) {
+      mpvClients.splice(i, 1);
+    }
+    throw e;
+  }
 
   return {
     stream,
@@ -397,10 +432,10 @@ async function startStream(stream, shared) {
           history,
           activity,
           sender: () => connectedSender,
-          info: { name: stream.name, rtpPort: stream.rtpPort },
+          info: { name: stream.name, rtpPort: stream.rtpPort, sourceId: stream.sourceId ?? null },
         }),
         // Announced where the now-playing reports go; without a router there is no one to tell.
-        router: addonHost ? { host: addonHost, apiPort: ROUTER_API_PORT, rtpPort: stream.rtpPort } : null,
+        router: addonHost ? { host: addonHost, apiPort: ROUTER_API_PORT, rtpPort: stream.rtpPort, sourceId: stream.sourceId } : null,
         logger: receiver.logger,
       });
       receiver.logger.info(
@@ -425,12 +460,195 @@ async function startStream(stream, shared) {
       metadata?.stopped();
       metadata?.close();
       await mpv.stop();
+      const i = mpvClients.indexOf(mpv);
+      if (i >= 0) {
+        mpvClients.splice(i, 1);
+      }
+    },
+  };
+}
+
+/** What the admin page needs of a running stream (admin.js). */
+function adminView(s, bindAddress) {
+  return {
+    id: s.stream.id,
+    device: {
+      name: s.stream.name,
+      screenName: s.stream.screenName,
+      dialPort: s.stream.dialPort,
+      bindAddress,
+      // `pipewire/ytm-out` is an mpv device spec; the node name is the part the
+      // PipeWire graph knows it by.
+      sinkName: s.stream.audioDevice.replace(/^pipewire\//, ''),
+    },
+    rtpPort: s.stream.rtpPort,
+    sourceId: s.stream.sourceId ?? null,
+    probes: { mpv: s.mpv, sender: s.sender },
+    playLimit: s.playLimit,
+    activity: s.activity,
+    volume: { get: () => s.player.getVolume(), set: (v) => s.player.setVolume(v) },
+  };
+}
+
+/**
+ * The add-on's way of running streams: whatever inputs the audio router lists
+ * (routerinputs.js), started, renamed and stopped while running, each playing into the
+ * router's graph. Returns the live map of running streams and a stop function.
+ */
+function runRouterInputs({ shared, startStream: start, stateBase, runtimeDir, router, activityLog, logger }) {
+  const map = new InputMap({ file: path.join(stateBase, 'inputs.json'), base: stateBase }).load();
+  let legacy = [];
+  if (process.env.YTCR_LEGACY_STREAMS) {
+    try {
+      legacy = JSON.parse(process.env.YTCR_LEGACY_STREAMS);
+    }
+    catch (e) {
+      logger.warn(`[inputs] YTCR_LEGACY_STREAMS is not JSON (${e.message}) — nothing to hand over`);
+    }
+  }
+  const running = new Map();
+  /** Inputs whose last start failed: id → when, so one that cannot start is retried every 30 s, not every poll. */
+  const failed = new Map();
+  const RETRY_MS = 30_000;
+  let warnedNoSocket = false;
+  let socket = null;
+  let watcher = null;
+  let chain = Promise.resolve();
+  const serial = (fn) => {
+    chain = chain.then(fn).catch((e) => logger.error(`[inputs] ${e.stack ?? e.message}`));
+    return chain;
+  };
+
+  /** Until the router reports every one of `ids` with its node in the graph (≤ 30 s). */
+  const waitForNodes = async (ids) => {
+    for (let i = 0; i < 30; i += 1) {
+      const config = await router.poll();
+      const present = new Set((config?.inputs ?? router.last?.inputs ?? []).filter((x) => x.present).map((x) => x.id));
+      if (ids.every((id) => present.has(id))) {
+        return;
+      }
+      await new Promise((r) => { setTimeout(r, 1000).unref?.(); });
+    }
+    logger.warn(`[audio] the router's input nodes are not all back after 30 s — restarting the players anyway`);
+  };
+
+  const stopOne = async (id, why) => {
+    const h = running.get(id);
+    running.delete(id);
+    await h?.stop().catch((e) => logger.warn(`[inputs] stopping '${id}' failed: ${e.message}`));
+    logger.info(`[inputs] cast target '${id}' stopped (${why})`);
+  };
+
+  const apply = async (config) => {
+    if (!map.handedOver) {
+      if (legacy.length && !map.exists) {
+        const result = await handOver({ legacy, map, router, base: stateBase, logger });
+        // Either way the list is to be acted on again: after a refusal so the next poll
+        // retries, after the hand-over because the router's list has just changed.
+        router.invalidate();
+        if (result.ok) {
+          activityLog.ok('Streams moved to the audio router', { detail: result.done.join('; ') });
+          void router.poll();
+        }
+        return;
+      }
+      map.markHandedOver();
+    }
+    // A socket the router no longer reports (its PipeWire restarting while its API runs)
+    // keeps the players as they are: the watcher restarts them once it is back.
+    if (config.socket && config.socket !== socket) {
+      // A different socket (or the first one): every player has to use the new one.
+      for (const id of [ ...running.keys() ]) {
+        await stopOne(id, 'the router\'s PipeWire socket changed');
+      }
+      socket = config.socket;
+      watcher?.stop();
+      watcher = socket ? watchRouterSocket(socket, {
+        logger,
+        onReturn: () => void serial(async () => {
+          // The router's daemon recreates the input nodes a moment after its PipeWire is
+          // back; a player that connects before its node is there gets some other sink.
+          await waitForNodes([ ...running.keys() ]);
+          for (const h of running.values()) {
+            await h.player.reattach("the audio router's PipeWire restarted")
+              .catch((e) => logger.warn(`[audio] restarting '${h.stream.id}' failed: ${e.message}`));
+          }
+        }),
+      }) : null;
+    }
+    if (!config.socket && !socket && !warnedNoSocket) {
+      warnedNoSocket = true;
+      logger.warn('[inputs] the audio router shares no PipeWire socket (is /share mapped, and the router current?) — '
+        + 'cast targets run, but nothing can be heard');
+    }
+    const wanted = new Map(config.inputs.map((i) => [ i.id, i ]));
+    map.prune([ ...wanted.keys() ]);
+    for (const [ id, h ] of [ ...running ]) {
+      const want = wanted.get(id);
+      if (!want) {
+        await stopOne(id, 'removed in the audio router');
+        activityLog.info(`Cast target removed: ${h.stream.name}`, { detail: 'removed in the audio router' });
+      }
+      else if (want.label !== h.stream.name || want.node_name !== h.stream.nodeName) {
+        await stopOne(id, 'renamed in the audio router');
+      }
+      else if (h.playLimit.describe().max_minutes !== want.max_continuous_play_minutes) {
+        h.playLimit.setMaxMinutes(want.max_continuous_play_minutes);
+      }
+    }
+    for (const id of [ ...failed.keys() ]) {
+      if (!wanted.has(id)) {
+        failed.delete(id);
+      }
+    }
+    for (const [ id, input ] of wanted) {
+      if (running.has(id)) {
+        continue;
+      }
+      if (Date.now() - (failed.get(id) ?? 0) < RETRY_MS) {
+        router.invalidate(); // still to do: look again at the next poll
+        continue;
+      }
+      let h = null;
+      try {
+        const stream = map.streamFor(input, runtimeDir);
+        h = await start(stream, { ...shared, routerSocket: socket });
+        await h.start();
+        running.set(id, h);
+        failed.delete(id);
+        activityLog.ok(`Cast target ready: ${stream.name}`, { detail: `plays into ${input.node_name}` });
+      }
+      catch (e) {
+        // One input that will not start must not keep the others from starting, and must
+        // not leave a half-built player behind holding its sockets.
+        logger.error(`[inputs] cannot run '${id}' (${e.message}) — retrying in ${RETRY_MS / 1000} s`);
+        activityLog.error(`Cast target ${input.label} could not start`, { detail: e.message });
+        await h?.stop().catch(() => {});
+        failed.set(id, Date.now());
+        router.invalidate();
+      }
+    }
+  };
+
+  router.on('change', (config) => void serial(() => apply(config)));
+  router.start();
+  return {
+    running,
+    async stop() {
+      router.stop();
+      watcher?.stop();
+      await serial(async () => {
+        await Promise.all([ ...running.keys() ].map((id) => stopOne(id, 'shutting down')));
+      });
     },
   };
 }
 
 async function main() {
-  const streamConfigs = streamsFromEnv(process.env, os.hostname());
+  // In the add-on, the audio router says which streams to run (routerinputs.js); on the
+  // Pi, the environment lists them, and each sends RTP.
+  const routerMode = process.env.YTCR_ROUTER_INPUTS === '1';
+  const streamConfigs = routerMode ? [] : streamsFromEnv(process.env, os.hostname());
   const bindAddress = pickBindAddress(console);
 
   // Where the audio-router add-on's API lives. Also what the admin page talks to,
@@ -491,7 +709,7 @@ async function main() {
   // What YouTube Music calls things, and the lists this receiver played. Both work
   // without a phone, which is the point: they are what the control API is made of.
   // The catalogue only answers once the resolver daemon runs (it owns the cookie jar).
-  const primaryState = streamConfigs[0].stateDir;
+  const primaryState = routerMode ? (process.env.YTCR_STATE_DIR || process.cwd()) : streamConfigs[0].stateDir;
   const catalogue = new Catalogue({ logger: console });
   const history = new PlayHistory({ dir: primaryState, logger: console });
 
@@ -531,7 +749,7 @@ async function main() {
   // neither asks for nor sends (screensecret.js). One file for every stream's screens.
   await sendScreenSecrets({
     file: path.join(primaryState, 'screen-secrets.json'),
-    keep: 4 * streamConfigs.length + 4,
+    keep: 4 * (routerMode ? DIAL_PORTS.length : streamConfigs.length) + 4,
     logger: console,
   });
   // What the Lounge screen reports about itself, from `screen.json` when there is one
@@ -558,13 +776,15 @@ async function main() {
   });
 
   const shared = {
-    resolver, catalogue, history, cache, bindAddress, addonHost, activityLog, streamCount: streamConfigs.length,
+    resolver, catalogue, history, cache, bindAddress, addonHost, activityLog,
+    // Inputs of the router come and go, so their log lines always say which one.
+    streamCount: routerMode ? 2 : streamConfigs.length,
   };
   const streams = [];
   for (const config of streamConfigs) {
     streams.push(await startStream(config, shared));
   }
-  const logger = streams[0].receiver.logger;
+  const logger = streams[0]?.receiver.logger ?? console;
   resolver.setLogger?.(logger);
   ytdlpDaemon?.setLogger(logger);
   catalogue.setLogger(logger);
@@ -599,6 +819,17 @@ async function main() {
   }
   updater.start();
 
+  const router = routerMode ? new RouterInputs({ host: addonHost ?? '127.0.0.1', apiPort: ROUTER_API_PORT, logger }) : null;
+  const inputs = routerMode ? runRouterInputs({
+    shared,
+    startStream,
+    stateBase: primaryState,
+    runtimeDir: process.env.XDG_RUNTIME_DIR || '/tmp',
+    router,
+    activityLog,
+    logger,
+  }) : null;
+
   // The admin page (admin.js): per stream the RTP source on the router, the player and
   // the auto-stop; for all of them the cookie jar and the repairs. Only when a port is
   // set — in the add-on that is ingress, so Home Assistant has authenticated the
@@ -607,23 +838,10 @@ async function main() {
   const admin = startAdmin({
     port: Number(process.env.YTCR_ADMIN_PORT) || null,
     bind: process.env.YTCR_ADMIN_BIND || undefined,
-    streams: streams.map((s) => ({
-      id: s.stream.id,
-      device: {
-        name: s.stream.name,
-        screenName: s.stream.screenName,
-        dialPort: s.stream.dialPort,
-        bindAddress,
-        // `pipewire/ytm-out` is an mpv device spec; the node name is the part the
-        // PipeWire graph knows it by.
-        sinkName: s.stream.audioDevice.replace(/^pipewire\//, ''),
-      },
-      rtpPort: s.stream.rtpPort,
-      probes: { mpv: s.mpv, sender: s.sender },
-      playLimit: s.playLimit,
-      activity: s.activity,
-      volume: { get: () => s.player.getVolume(), set: (v) => s.player.setVolume(v) },
-    })),
+    // Live in the add-on: the inputs the router lists right now.
+    streams: inputs ? () => [ ...inputs.running.values() ].map((s) => adminView(s, bindAddress))
+      : streams.map((s) => adminView(s, bindAddress)),
+    inputs: router,
     router: { host: addonHost ?? '127.0.0.1', apiPort: ROUTER_API_PORT },
     jar: {
       file: process.env.YTCR_COOKIES,
@@ -636,8 +854,6 @@ async function main() {
     },
     resolverDaemon: () => !!ytdlpDaemon,
     activity: activityLog,
-    // The extra streams are add-on options, edited on the page; the Pi has no Supervisor.
-    streamOptions: process.env.SUPERVISOR_TOKEN ? new AddonOptions() : null,
     maintenance: {
       // What restarting the add-on did for the resolver, without stopping the song: the
       // fast path's visitor, every cached URL and verdict, and the yt-dlp process.
@@ -674,6 +890,7 @@ async function main() {
     admin?.close();
     updater.stop();
     await Promise.all(streams.map((s) => s.stop()));
+    await inputs?.stop();
     await ytdlpDaemon?.stop();
     process.exit(0);
   };

@@ -33,7 +33,6 @@ import { execFile } from 'child_process';
 import { existsSync } from 'fs';
 import { readFile, rename, stat, unlink, writeFile } from 'fs/promises';
 import path from 'path';
-import { validateExtraStreams } from './streamconfig.js';
 import { fileURLToPath } from 'url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -428,6 +427,14 @@ function sinkProbe(sinkName) {
   });
 }
 
+/** Whether the audio router's PipeWire socket is there to play into (the add-on). */
+function socketProbe(socket) {
+  return async () => {
+    const file = socket();
+    return file ? existsSync(file) : false;
+  };
+}
+
 function ytdlpVersionProbe(ytdlp) {
   return cached(TTL_MS.ytdlp, async () => {
     if (!ytdlp) {
@@ -474,7 +481,7 @@ async function playback(mpv) {
  * @param {object} o
  * @param {number|null} o.port           YTCR_ADMIN_PORT; null disables the page entirely.
  * @param {string|undefined} o.bind      Address to listen on; undefined = every interface.
- * @param {object[]} [o.streams]        The cast targets (streams.js), the first being the one the
+ * @param {object[]|Function} [o.streams] The cast targets (streams.js), the first being the one the
  *   page opens on. Each is `{id, device, rtpPort, probes: {mpv, sender}, playLimit, activity,
  *   volume}`: what it advertises (name, ports, sink), the UDP port it transmits to, its live
  *   state, its auto-stop (playlimit.js), its view of the activity log, and its own level —
@@ -489,64 +496,90 @@ async function playback(mpv) {
  *   `updater` (ytdlpupdate.js), `restartAddon()` (null where nothing can restart us),
  *   `loadedYtdlp()` (the version the resolver daemon imported).
  *
+ *   A function instead of a list: the inputs the audio router asks for right now
+ *   (routerinputs.js), asked on every request because they come and go.
+ * @param {object} [o.inputs]            The router's input list (`RouterInputs`), in the add-on:
+ *   then the router owns the names and the auto-stop, and audio goes straight into its graph.
+ *
  * Without `streams`, `device`, `rtpPort`, `probes` (with `resolverDaemon`), `playLimit`,
  * `activity` and `volume` describe the one stream.
  */
 export default function startAdmin({ port, bind, streams = null, router, jar, resolverDaemon = null,
-  activity = null, maintenance = {}, streamOptions = null, logger = console,
+  activity = null, maintenance = {}, inputs = null, logger = console,
   // One stream, the way callers described it before there could be several.
   device, rtpPort, probes, playLimit = null, volume = null }) {
   if (!port) {
     return null;
   }
-  const list = (streams ?? [ { id: 'main', device, rtpPort, probes, playLimit, activity, volume } ]).map((st, i) => ({
-    ...st,
-    // The first stream's source keeps the label it always had; the others are named
-    // after their stream, which is what the router derives their node names from.
-    api: new Router({ ...router, rtpPort: st.rtpPort, label: i === 0 ? SOURCE_LABEL : st.device.name }),
-    sink: sinkProbe(st.device.sinkName),
-    activity: st.activity ?? null,
-    playLimit: st.playLimit ?? null,
-    volume: st.volume ?? null,
-  }));
+  // Per stream, made once and kept: the router client (RTP mode) and the sink probe
+  // carry caches that must outlive one request.
+  const extras = new Map();
+  const withExtras = (st, i) => {
+    let x = extras.get(st.id);
+    if (!x) {
+      x = {
+        // The first stream's source keeps the label it always had; the others are named
+        // after their stream, which is what the router derives their node names from.
+        api: st.rtpPort ? new Router({ ...router, rtpPort: st.rtpPort, label: i === 0 ? SOURCE_LABEL : st.device.name }) : null,
+        sink: inputs ? socketProbe(() => inputs.last?.socket ?? null) : sinkProbe(st.device.sinkName),
+      };
+      extras.set(st.id, x);
+    }
+    return { ...st, ...x, activity: st.activity ?? null, playLimit: st.playLimit ?? null, volume: st.volume ?? null };
+  };
+  const single = [ { id: 'main', device, rtpPort, probes, playLimit, activity, volume } ];
+  const current = () => (typeof streams === 'function' ? streams() : (streams ?? single)).map(withExtras);
   const daemonUp = resolverDaemon ?? probes?.resolverDaemon ?? (() => false);
   // Shared entries (yt-dlp, cookies, repairs) go to the whole log; a stream's own go
   // through its view of it, so they say which stream they are about.
-  const log = activity ?? list[0].activity;
-  /** The stream a request is about: `?stream=<id>`, the first one without. */
-  const pick = (url) => list.find((st) => st.id === url?.searchParams.get('stream')) ?? list[0];
+  const log = activity ?? single[0].activity;
+  /** The stream a request is about: `?stream=<id>`, the first one without; null when none runs. */
+  const pick = (url) => {
+    const list = current();
+    return list.find((st) => st.id === url?.searchParams.get('stream')) ?? list[0] ?? null;
+  };
   const cookies = new CookieJar(jar);
   const ytdlpVersion = ytdlpVersionProbe(jar.ytdlp);
   const page = path.join(HERE, 'admin.html');
 
   const handlers = {
     'GET /api/status': async (req, url) => {
+      const list = current();
       const st = pick(url);
       const [ routerStatus, cookieStatus, sinkPresent, version, play, level ] = await Promise.all([
-        st.api.status(), cookies.status(), st.sink(), ytdlpVersion(), playback(st.probes.mpv),
-        st.volume ? st.volume.get().catch(() => null) : null,
+        st?.api ? st.api.status() : null, cookies.status(), st ? st.sink() : null, ytdlpVersion(),
+        st ? playback(st.probes.mpv) : null, st?.volume ? st.volume.get().catch(() => null) : null,
       ]);
       return [ 200, {
-        stream: st.id,
-        streams: list.map((x) => ({ id: x.id, name: x.device.name, rtp_port: x.rtpPort, dial_port: x.device.dialPort })),
+        stream: st?.id ?? null,
+        streams: list.map((x) => ({ id: x.id, name: x.device.name, rtp_port: x.rtpPort ?? null, dial_port: x.device.dialPort })),
+        // The add-on: its inputs are the router's, and play into the router's graph.
+        mode: inputs ? 'router' : 'rtp',
+        inputs: inputs ? {
+          ...inputs.state,
+          socket: inputs.last?.socket ?? null,
+          socket_present: !!(inputs.last?.socket && existsSync(inputs.last.socket)),
+          listed: inputs.last?.inputs?.map((i) => ({ id: i.id, label: i.label, node_name: i.node_name })) ?? null,
+        } : null,
         receiver: {
           version: process.env.ADDON_VERSION ?? null,
-          device_name: st.device.name,
-          screen_name: st.device.screenName,
-          dial_port: st.device.dialPort,
-          bind_address: st.device.bindAddress ?? null,
-          sink_name: st.device.sinkName,
+          device_name: st?.device.name ?? null,
+          screen_name: st?.device.screenName ?? null,
+          dial_port: st?.device.dialPort ?? null,
+          bind_address: st?.device.bindAddress ?? null,
+          sink_name: st?.device.sinkName ?? null,
           sink_present: sinkPresent,
+          source_id: st?.sourceId ?? null,
           resolver_daemon: daemonUp(),
           ytdlp_version: version,
-          sender: st.probes.sender(),
+          sender: st ? st.probes.sender() : null,
           playback: play,
           volume: level,
         },
-        rtp: { host: router.host, port: st.rtpPort, required: REQUIRED_RTP },
+        rtp: st?.rtpPort ? { host: router.host, port: st.rtpPort, required: REQUIRED_RTP } : null,
         router: routerStatus,
         cookies: cookieStatus,
-        playback_limit: st.playLimit?.describe() ?? null,
+        playback_limit: st?.playLimit ? { ...st.playLimit.describe(), set_in_router: !!inputs } : null,
         maintenance: {
           ytdlp_installed: version,
           ytdlp_loaded: maintenance.loadedYtdlp?.() ?? null,
@@ -560,67 +593,8 @@ export default function startAdmin({ port, bind, streams = null, router, jar, re
       } ];
     },
 
-    // The extra streams, as kept in the add-on's options (streamconfig.js). Read from
-    // there rather than from what runs, so a list saved but not yet applied shows as saved.
-    'GET /api/streams': async () => {
-      const editable = !!(streamOptions?.available && maintenance.restartAddon);
-      let extra = null;
-      let error = null;
-      if (streamOptions?.available) {
-        try {
-          extra = await streamOptions.extraStreams();
-        }
-        catch (e) {
-          error = e.message;
-        }
-      }
-      return [ 200, {
-        editable,
-        error,
-        primary: { name: list[0].device.name, rtp_port: list[0].rtpPort },
-        extra,
-        running: list.map((x) => ({ id: x.id, name: x.device.name, rtp_port: x.rtpPort })),
-      } ];
-    },
-
-    // Save the extra streams and restart, which is what applies them. A stream that is
-    // gone also loses its router source, so the router does not keep an input that
-    // nothing will ever send to again.
-    'PUT /api/streams': async (req) => {
-      if (!streamOptions?.available || !maintenance.restartAddon) {
-        return [ 404, { ok: false, error: 'streams can only be changed in the add-on' } ];
-      }
-      let body;
-      try {
-        body = JSON.parse(await readBody(req));
-      }
-      catch {
-        return [ 400, { ok: false, error: 'expected a JSON body' } ];
-      }
-      const checked = validateExtraStreams(body.extra_streams, { name: list[0].device.name, rtpPort: list[0].rtpPort });
-      if (!checked.ok) {
-        return [ 400, checked ];
-      }
-      await streamOptions.setExtraStreams(checked.streams);
-      const kept = new Set(checked.streams.map((x) => x.name.toLowerCase()));
-      for (const gone of list.slice(1).filter((x) => !kept.has(x.device.name.toLowerCase()))) {
-        const result = await gone.api.remove().catch((e) => ({ ok: false, error: e.message }));
-        logger.info(`[admin] stream "${gone.device.name}" removed; its router source: ${result.ok ? result.action : `not removed — ${result.error}`}`);
-      }
-      const names = checked.streams.map((x) => x.name).join(', ') || 'none';
-      log?.command('admin page', 'Streams changed — restarting the add-on', { detail: `extra streams: ${names}` });
-      logger.info(`[admin] extra streams saved (${names}); restarting the add-on to apply them`);
-      setTimeout(() => {
-        maintenance.restartAddon().catch((e) => {
-          logger.error(`[admin] add-on restart failed: ${e.message}`);
-          log?.error('Restarting the add-on failed', { detail: e.message });
-        });
-      }, 200);
-      return [ 202, { ok: true, extra: checked.streams } ];
-    },
-
     'POST /api/volume': async (req, url) => {
-      const { volume, activity: streamLog } = pick(url);
+      const { volume, activity: streamLog } = pick(url) ?? {};
       if (!volume) {
         return [ 404, { ok: false, error: 'this receiver has no volume control' } ];
       }
@@ -686,9 +660,12 @@ export default function startAdmin({ port, bind, streams = null, router, jar, re
 
     // The receiver's own settings. One so far: the auto-stop's maximum continuous play.
     'POST /api/settings': async (req, url) => {
-      const { playLimit } = pick(url);
+      const { playLimit } = pick(url) ?? {};
       if (!playLimit) {
         return [ 404, { ok: false, error: 'this receiver has no auto-stop' } ];
+      }
+      if (inputs) {
+        return [ 409, { ok: false, error: 'the auto-stop of an input is set in the audio router' } ];
       }
       let body;
       try {
@@ -708,6 +685,9 @@ export default function startAdmin({ port, bind, streams = null, router, jar, re
 
     'POST /api/rtp-source': async (req, url) => {
       const st = pick(url);
+      if (!st?.api) {
+        return [ 404, { ok: false, error: "this receiver sends no RTP: its inputs are the audio router's" } ];
+      }
       const result = await st.api.ensureSource();
       logger.info(`[admin] RTP source on :${st.rtpPort}: ${result.ok ? result.action : `failed — ${result.error}`}`);
       return [ result.ok ? 200 : 502, result ];
@@ -771,7 +751,7 @@ export default function startAdmin({ port, bind, streams = null, router, jar, re
   // An extra stream's router source is made for it, so adding a stream on this page is
   // all it takes. Retried while the router is still starting. The first stream's stays
   // the button's job, as it always was.
-  for (const st of list.slice(1)) {
+  for (const st of (typeof streams === 'function' ? [] : current()).slice(1)) {
     void (async () => {
       for (let attempt = 0; attempt < 10; attempt += 1) {
         const result = await st.api.ensureSource().catch((e) => ({ ok: false, error: e.message }));
