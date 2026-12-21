@@ -11,7 +11,7 @@ edition = "2021"
 # `vendor/libairptp` needs no entry (C, no Cargo.toml), and neither does sendspin,
 # which is a submodule above this directory and so can never join.
 [workspace]
-exclude = ["vendor/airplay2-sender", "vendor/shairplay"]
+exclude = ["vendor/airplay2-sender", "vendor/librespot-connect", "vendor/shairplay"]
 
 [dependencies]
 pipewire = "0.10"
@@ -105,7 +105,10 @@ airplay-core = { path = "vendor/airplay2-sender/crates/airplay-core" }
 # and libmdns — the pure-Rust responder — as the only zeroconf backend; the
 # others need avahi's D-Bus or its compat library on the host.
 librespot-core = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
-librespot-connect = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# Vendored 0.8.0 with one fix: tapping a track in the playing playlist restarted
+# the current one (vendor/librespot-connect/VENDORED.md). Back to crates.io once
+# a release carries upstream's fix.
+librespot-connect = { path = "vendor/librespot-connect", default-features = false, features = ["rustls-tls-webpki-roots"] }
 librespot-discovery = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots", "with-libmdns"] }
 librespot-metadata = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
 librespot-playback = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }

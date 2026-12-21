@@ -693,6 +693,25 @@ mod tests {
         assert_eq!(panic_message(caught.as_ref()), "static");
     }
 
+    /// Tapping a track in the playlist that is already playing: the app sends an
+    /// empty uri next to the uid of the tapped track. Resolving by the empty uri
+    /// fell back to index 0 and restarted the current track (vendored fix in
+    /// vendor/librespot-connect/VENDORED.md).
+    #[test]
+    fn a_skip_to_with_an_empty_uri_plays_the_track_its_uid_names() {
+        use librespot_connect::PlayingTrack;
+        use librespot_core::dealer::protocol::SkipTo;
+        let parse = |json: &str| -> Option<PlayingTrack> { serde_json::from_str::<SkipTo>(json).unwrap().try_into().ok() };
+
+        let tapped = parse(r#"{"track_uri":"","track_uid":"7c6a2e9f1b3d4a5c","track_index":12}"#);
+        assert!(matches!(tapped, Some(PlayingTrack::Uid(ref uid)) if uid == "7c6a2e9f1b3d4a5c"), "{tapped:?}");
+        let by_index = parse(r#"{"track_uri":"","track_uid":"","track_index":12}"#);
+        assert!(matches!(by_index, Some(PlayingTrack::Index(12))), "{by_index:?}");
+        let by_uri = parse(r#"{"track_uri":"spotify:track:1QV6tiMFM6fSOKOGLMHYYg","track_uid":"7c6a2e9f1b3d4a5c"}"#);
+        assert!(matches!(by_uri, Some(PlayingTrack::Uri(ref uri)) if uri == "spotify:track:1QV6tiMFM6fSOKOGLMHYYg"), "{by_uri:?}");
+        assert!(parse(r#"{"track_uri":""}"#).is_none());
+    }
+
     #[test]
     fn duration_of_counts_frames_not_samples() {
         assert_eq!(duration_of(2 * 44_100), Duration::from_secs(1));
