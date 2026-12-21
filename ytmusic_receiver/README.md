@@ -79,6 +79,48 @@ cannot disagree about what a valid jar is.
 | `control_port` | `8094` | The control API Home Assistant drives playback through — on `127.0.0.1` only, see below. Not 8096 (Jellyfin) or 8095 (Music Assistant) |
 | `audio_cache_mb` | `1024` | Played songs kept on disk (`/data/audio-cache`), so a song heard before starts from a file; least recently played go first. `0` turns it off. Not included in backups |
 | `log_level` | `info` | |
+| `extra_streams` | *(none)* | More cast targets, each `{name, rtp_port}` (the port is optional). Easiest edited on the admin page; see below |
+
+### Several streams
+
+Each `extra_streams` entry is one more device in the YouTube Music app's cast list, under
+its `name`, and one more RTP source on the router. Each plays its own songs, so different
+phones (or Home Assistant) can play different music on different speakers at once; route
+each source wherever it should play, as with the first one. What is about YouTube rather
+than about one cast is shared: the resolver, the audio cache (a song cached by one stream
+starts from the file on every other), the cookie jar and yt-dlp updates.
+
+**On the admin page** (the add-on's sidebar panel), the Streams section lists them: add
+one, rename it, give it a port or leave the port empty, remove it, then **Save and
+restart**. The list is stored in the add-on's options, so the Configuration tab shows the
+same thing and can edit it too:
+
+```yaml
+extra_streams:
+  - name: Küche
+  - name: Bad
+    rtp_port: 46010
+```
+
+Applying a change restarts the add-on, which stops whatever plays: each stream's PipeWire
+sink is created when the add-on starts.
+
+- **Ports:** an entry without `rtp_port` gets the next free one above every stream's
+  (46003, 46004 …). Its DIAL server listens on 8111-8118 and its control API on
+  127.0.0.1:8131-8138, by position in the list. At most 8 extras.
+- **The router source:** created by the add-on when an extra stream starts, labelled with
+  the stream's name, and removed when the stream is removed on the admin page. Home
+  Assistant gets a media player for it like the first one's. The buttons at the top of
+  the admin page pick which stream the page shows.
+- **What is per stream:** its Lounge screens (`/data/state/streams/<id>/lounge.json`), its
+  auto-stop, its volume and its now-playing. The activity list shows every stream, each
+  line labelled with the stream it is about.
+- **Limits:** a phone casts to one device at a time, so two streams playing at once need
+  two phones, or one started from Home Assistant. Two streams playing songs that are not
+  cached mean twice the YouTube requests on one account, which makes the "confirm you're
+  not a bot" check more likely.
+- **Clashes:** a name already used, or an RTP port already taken, skips the entry (the log
+  says so). The first stream keeps its state and pairing where it always was.
 
 `host_network: true` is required twice over: DIAL discovery is SSDP multicast, so the phone
 can only find the receiver if it shares the host's LAN interface, and the RTP target is the

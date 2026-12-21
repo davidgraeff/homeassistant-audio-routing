@@ -42,6 +42,9 @@ import { overrideScreenIdentity } from './screenidentity.js';
 import { acknowledgeHonestly } from './loungeack.js';
 import { sendScreenSecrets } from './screensecret.js';
 import { AlreadyRunningError } from './singleton.js';
+import FileDataStore from './filestore.js';
+import { streamsFromEnv } from './streams.js';
+import { AddonOptions } from './streamconfig.js';
 
 /** Interfaces that must never be advertised over DIAL. */
 const IGNORED_IFACE = /^(lo|docker|veth|br-|virbr|tailscale|zt|wg)/;
@@ -82,8 +85,7 @@ function pickBindAddress(logger) {
   return candidates[0].address;
 }
 
-function buildMpvArgs() {
-  const audioDevice = process.env.YTCR_AUDIO_DEVICE || 'pipewire/ytm-out';
+function buildMpvArgs(audioDevice) {
   const args = [
     '--idle=yes',
     '--no-video',
@@ -93,7 +95,7 @@ function buildMpvArgs() {
     // terminal *input* handling (there is no tty under systemd anyway).
     '--input-terminal=no',
     '--msg-level=all=warn',
-    // Pin the output to the `ytm-out` RTP sink. Without this WirePlumber picks a
+    // Pin the output to this stream's RTP sink (`ytm-out` for the first). Without this WirePlumber picks a
     // device, and on this box the wrong pick means the audio never leaves the Pi.
     `--audio-device=${audioDevice}`,
     // Keep the device open across playlist items so the RTP sink is not torn
@@ -234,57 +236,210 @@ function jscResidentNode() {
 }
 
 /**
- * The MpvClient, visible to the top-level error handler. An mpv spawned before a
+ * The MpvClients, visible to the top-level error handler. An mpv spawned before a
  * later startup step failed has to be killed on the way out, or it stays attached
- * to `ytm-out` — mixing into the RTP stream with nothing left to control it, and
+ * to its sink — mixing into the RTP stream with nothing left to control it, and
  * `Restart=always` then stacks another one on top of it every few seconds.
  */
-let mpvClient = null;
+const mpvClients = [];
 /** Likewise the resolver daemon: a child that outlives a failed startup. */
 let ytdlpDaemon = null;
 
-async function main() {
-  const socketPath = process.env.YTCR_MPV_SOCKET
-    || `${process.env.XDG_RUNTIME_DIR || '/tmp'}/ytmusic-mpv.sock`;
+/** Where the audio-router add-on's API lives, and its port. */
+const ROUTER_API_PORT = Number(process.env.YTCR_ADDON_API_PORT || 8099);
 
-  // Two DISTINCT names on purpose: per the library, `name` is what a sender shows
-  // when it found us over DIAL and `screenName` when it found us through manual
-  // pairing ("Link with TV code"). Keeping them different means the picker itself
-  // tells you which path worked — a free diagnostic.
-  const deviceName = process.env.YTCR_DEVICE_NAME || `Musik (${os.hostname()})`;
-  const screenName = process.env.YTCR_SCREEN_NAME || `${deviceName} [code]`;
-
-  const dialPort = Number(process.env.YTCR_DIAL_PORT || 8099);
-  const audioDevice = process.env.YTCR_AUDIO_DEVICE || 'pipewire/ytm-out';
-  const bindAddress = pickBindAddress(console);
+/**
+ * Everything one cast target needs that no other may share: its mpv and player, its
+ * DIAL server and Lounge screens, its now-playing reports and its control API
+ * (streams.js). Returns what the admin page and the shutdown need of it.
+ */
+async function startStream(stream, shared) {
+  const { resolver, catalogue, history, cache, bindAddress, addonHost, activityLog } = shared;
+  const activity = activityLog.forStream(stream.id);
+  const tag = shared.streamCount > 1 ? `[${stream.id}] ` : '';
 
   const mpv = new MpvClient({
     binary: process.env.YTCR_MPV_BINARY || 'mpv',
-    args: buildMpvArgs(),
-    socketPath,
+    args: buildMpvArgs(stream.audioDevice),
+    socketPath: stream.mpvSocket,
     logger: console, // upgraded to the receiver's logger before start()
   });
-  mpvClient = mpv;
+  mpvClients.push(mpv);
 
   // Now-playing reporting to the add-on (metadata.js). Off unless the add-on host
   // is configured: this role is otherwise a pure RTP sender that talks to nobody,
-  // and it must stay able to run that way.
-  // Where the audio-router add-on's API lives. Also what the admin page talks to,
-  // so it is no longer only about metadata — `YTCR_REPORT_METADATA=false` turns the
+  // and it must stay able to run that way. `YTCR_REPORT_METADATA=false` turns the
   // *reporting* off while leaving the host known (the add-on's `report_metadata`
-  // option). Unset means on, which is what the Pi's unit relies on.
-  const addonHost = process.env.YTCR_ADDON_HOST;
+  // option). Unset means on, which is what the Pi's unit relies on. The router keys
+  // the reports by RTP port, so each stream's reach its own source.
   const metadata = addonHost && process.env.YTCR_REPORT_METADATA !== 'false'
-    ? new MetadataReporter({
-      host: addonHost,
-      apiPort: Number(process.env.YTCR_ADDON_API_PORT || 8099),
-      rtpPort: Number(process.env.YTCR_RTP_PORT || 46001),
-      logger: console,
-    })
+    ? new MetadataReporter({ host: addonHost, apiPort: ROUTER_API_PORT, rtpPort: stream.rtpPort, logger: console })
     : null;
+
+  // The auto-stop (playlimit.js): its limit is set on the admin page and kept in the
+  // stream's state directory, so it survives restarts and each stream has its own.
+  const playLimit = new PlayLimit({ file: path.join(stream.stateDir, 'settings.json'), logger: console }).load();
+
+  // The connected remotes' apps (`android.m-phone-…`, `web`…), for the volume step: a
+  // small change counts as a button press only while every remote is a phone app.
+  const senderApps = new Map();
+  const onlyPhones = () => senderApps.size > 0 && [ ...senderApps.values() ].every((app) => /^(android|ios)/.test(app ?? ''));
+
+  const player = new MpvPlayer(mpv, metadata, resolver,
+    { catalogue, history, cache, limit: playLimit, activity, buttonSenders: onlyPhones });
+
+  const receiver = new YouTubeCastReceiver(player, {
+    dial: {
+      port: stream.dialPort,
+      ...(bindAddress ? { bindToAddresses: [ bindAddress ] } : {}),
+    },
+    device: { name: stream.name, screenName: stream.screenName },
+    // Next/previous from the list the phone sent (castqueue.js). The library's own
+    // handler asks YouTube anonymously, cannot see private lists or Liked Music, and so
+    // ended those casts after their first song.
+    app: { playlistRequestHandler: new CastQueueHandler({ catalogue }) },
+    // The Lounge screens the phone paired with. The primary keeps the library's own
+    // store in the working directory, where they always were; every other stream needs
+    // one of its own, or it would load the primary's screens (filestore.js).
+    ...(stream.primary ? {} : { dataStore: new FileDataStore(path.join(stream.stateDir, 'lounge.json')) }),
+    logLevel: process.env.YTCR_LOG_LEVEL || 'info',
+  });
+  mpv.setLogger(receiver.logger);
+  playLimit.setLogger(receiver.logger);
+  metadata?.attach(mpv);
+
+  /** The phone currently driving this stream, for the admin page to show. Kept from the
+   *  events rather than read out of the library, because these are the same two
+   *  moments the log already reports. */
+  let connectedSender = null;
+
+  receiver.on('senderConnect', (sender) => {
+    // Fresh session state for the first track. It expires in minutes (see
+    // MAX_WARM_AGE_S), and the first play after a connect is the resolve least able to
+    // absorb a retry — the user is waiting on it with nothing prefetched.
+    ytdlpDaemon?.refresh('sender connected');
+    senderApps.set(sender.id, sender.app ?? null);
+    const isYtMusic = sender.client?.key === Constants.CLIENTS.YTMUSIC.key;
+    connectedSender = {
+      name: sender.name,
+      client: sender.client?.name ?? null,
+      yt_music: isYtMusic,
+      since: Date.now(),
+    };
+    activity.info(`Phone connected: ${sender.name}`, { source: SOURCES.PHONE, detail: sender.client?.name ?? null });
+    receiver.logger.info(
+      `[ytcr] ${tag}sender connected: ${sender.name}` +
+      `${sender.client?.name ? ` (${sender.client.name})` : ''}` +
+      `${isYtMusic ? ' — YouTube Music' : ''}`);
+  });
+  receiver.on('senderDisconnect', (sender) => {
+    senderApps.delete(sender.id);
+    connectedSender = null;
+    activity.info(`Phone disconnected: ${sender.name}`, { source: SOURCES.PHONE });
+    receiver.logger.info(`[ytcr] ${tag}sender disconnected: ${sender.name}`);
+  });
+  // What the phone is told when the receiver changes song by itself (a song ended, an
+  // unplayable one was skipped): the library sends `nowPlaying` with exactly these fields,
+  // and a phone that keeps showing the old song is otherwise impossible to tell apart from
+  // one that was never told. Changes a phone asked for carry its AID and are left out.
+  player.on('state', ({ AID, current, previous }) => {
+    if (!connectedSender || (AID !== undefined && AID !== null)) {
+      return;
+    }
+    const now = current?.queue?.current;
+    const was = previous?.queue?.current;
+    if (!now || (was && was.id === now.id && was.context?.index === now.context?.index
+      && previous.queue.id === current.queue.id)) {
+      return;
+    }
+    const c = now.context ?? {};
+    const title = catalogue.track(now.id)?.title;
+    activity.info(`Told the phone: now playing ${title ? `“${title}”` : now.id}`, {
+      detail: `nowPlaying ${now.id}, list ${c.playlistId ?? 'none'}, index ${c.index ?? 'none'}`
+        + `${c.params ? ', params' : ''}${c.ctt ? ', ctt' : ''}`,
+      videoId: now.id,
+    });
+  });
+  receiver.on('error', (error) => {
+    receiver.logger.error(`[ytcr] ${tag}receiver error:`, error);
+  });
+
+  await mpv.start();
+
+  return {
+    stream,
+    mpv,
+    player,
+    receiver,
+    metadata,
+    playLimit,
+    activity,
+    sender: () => connectedSender,
+    control: null,
+    async start() {
+      await receiver.start();
+      // The control API (control.js): Home Assistant's way to play, pause, skip and start
+      // a playlist without a phone. Off unless a port is set. Loopback by default — in
+      // the add-on, Home Assistant and the router are on this host, and the API has no
+      // authentication. The URL announced to the router is what Home Assistant will
+      // call, so a LAN bind announces the LAN address the DIAL server uses. Announced
+      // per RTP port, so Home Assistant controls each stream through its own source.
+      const controlBind = process.env.YTCR_CONTROL_BIND || '127.0.0.1';
+      const controlHost = [ '0.0.0.0', '::' ].includes(controlBind) ? (bindAddress ?? '127.0.0.1') : controlBind;
+      this.control = startControl({
+        port: stream.controlPort,
+        bind: controlBind,
+        advertisedUrl: (stream.primary && process.env.YTCR_CONTROL_URL)
+          || `http://${controlHost}:${stream.controlPort}`,
+        controller: new Controller({
+          player,
+          catalogue,
+          history,
+          activity,
+          sender: () => connectedSender,
+          info: { name: stream.name, rtpPort: stream.rtpPort },
+        }),
+        // Announced where the now-playing reports go; without a router there is no one to tell.
+        router: addonHost ? { host: addonHost, apiPort: ROUTER_API_PORT, rtpPort: stream.rtpPort } : null,
+        logger: receiver.logger,
+      });
+      receiver.logger.info(
+        `[ytcr] ${tag}ready — DIAL name "${stream.name}" on ${bindAddress ?? 'all interfaces'}:${stream.dialPort}, ` +
+        `audio -> ${stream.audioDevice}` +
+        (metadata ? `, metadata -> ${addonHost}` : ', metadata reporting off') +
+        (ytdlpDaemon ? ', resolver: long-lived yt-dlp' : ', resolver: yt-dlp per track') +
+        (this.control ? `, control API on :${stream.controlPort}` : ', control API off'));
+    },
+    async stop() {
+      // Withdraws the announcement, so Home Assistant marks the source unavailable now
+      // rather than when the router's TTL runs out.
+      await this.control?.close().catch(() => {});
+      try {
+        await receiver.stop();
+      }
+      catch (e) {
+        receiver.logger.warn(`[ytcr] ${tag}receiver stop failed: ${e.message}`);
+      }
+      // Leave the add-on with a cleared entry rather than a track that stopped
+      // playing when this service did.
+      metadata?.stopped();
+      metadata?.close();
+      await mpv.stop();
+    },
+  };
+}
+
+async function main() {
+  const streamConfigs = streamsFromEnv(process.env, os.hostname());
+  const bindAddress = pickBindAddress(console);
+
+  // Where the audio-router add-on's API lives. Also what the admin page talks to,
+  // so it is not only about metadata.
+  const addonHost = process.env.YTCR_ADDON_HOST;
   // Pre-resolve upcoming tracks (resolver.js). Uses the same yt-dlp, runtime and
   // cookies as mpv's ytdl_hook, so a prefetched URL is exactly what mpv would have
-  // resolved — it just happens while the previous track is still playing.
+  // resolved — it just happens while the previous track is still playing. One for
+  // every stream: what a song resolves to does not depend on who plays it.
   const resolver = new Resolver({
     ytdlp: process.env.YTCR_YTDL_PATH,
     // One anonymous VISIONOS `/player` request before yt-dlp (visionos.js): ~0.1 s
@@ -336,12 +491,13 @@ async function main() {
   // What YouTube Music calls things, and the lists this receiver played. Both work
   // without a phone, which is the point: they are what the control API is made of.
   // The catalogue only answers once the resolver daemon runs (it owns the cookie jar).
+  const primaryState = streamConfigs[0].stateDir;
   const catalogue = new Catalogue({ logger: console });
-  const history = new PlayHistory({ dir: process.env.YTCR_STATE_DIR || process.cwd(), logger: console });
+  const history = new PlayHistory({ dir: primaryState, logger: console });
 
-  // Played songs on disk (audiocache.js), so a song heard before starts from a file. Off
-  // unless a directory is configured — the add-on sets one in /data; on the Pi's SD card
-  // it is an explicit choice. `YTCR_AUDIO_CACHE_MB=0` turns it off there too.
+  // Played songs on disk (audiocache.js), so a song heard before starts from a file — on
+  // any stream. Off unless a directory is configured — the add-on sets one in /data; on
+  // the Pi's SD card it is an explicit choice. `YTCR_AUDIO_CACHE_MB=0` turns it off there too.
   const cacheMb = Number(process.env.YTCR_AUDIO_CACHE_MB ?? 1024);
   let cache = null;
   if (process.env.YTCR_AUDIO_CACHE_DIR && cacheMb > 0) {
@@ -355,20 +511,11 @@ async function main() {
     }
   }
 
-  // The auto-stop (playlimit.js): its limit is set on the admin page and kept next to
-  // the play history, so it survives restarts.
-  const playLimit = new PlayLimit({
-    file: path.join(process.env.YTCR_STATE_DIR || process.cwd(), 'settings.json'),
-    logger: console,
-  }).load();
+  // What the admin page lists live: every command, where it came from, and what came of
+  // it. One list for all streams; each entry says which stream it is about.
+  const activityLog = new Activity();
 
-  // What the admin page lists live: every command, where it came from, and what came of it.
-  const activity = new Activity();
-
-  // Before the receiver exists: a YouTube Music phone must pair with the YouTube Music
-  // screen, or it gets no playback state back at all (dialtheme.js).
-  // What the Lounge screen reports about itself, from `screen.json` when there is one
-  // (screenidentity.js) — the values the library hardcodes.
+  // Library patches, installed once for every stream.
   // Autoplay for every remote. yt-cast-receiver enables it only when every connected remote
   // advertises `atp`, and neither YouTube Music's web player (`que,mlm`) nor its phone app
   // does — so a list ran out and stopped, and the web player, which casts one song at a
@@ -381,26 +528,22 @@ async function main() {
   // received, or remotes stop following after its first song change (loungeack.js).
   await acknowledgeHonestly({ logger: console });
   // YouTube refuses a screen's session without its screen id secret, which the library
-  // neither asks for nor sends (screensecret.js).
+  // neither asks for nor sends (screensecret.js). One file for every stream's screens.
   await sendScreenSecrets({
-    file: path.join(process.env.YTCR_STATE_DIR || process.cwd(), 'screen-secrets.json'),
+    file: path.join(primaryState, 'screen-secrets.json'),
+    keep: 4 * streamConfigs.length + 4,
     logger: console,
   });
-  await overrideScreenIdentity(path.join(process.env.YTCR_STATE_DIR || process.cwd(), 'screen.json'),
-    { logger: console });
+  // What the Lounge screen reports about itself, from `screen.json` when there is one
+  // (screenidentity.js) — the values the library hardcodes.
+  await overrideScreenIdentity(path.join(primaryState, 'screen.json'), { logger: console });
+  // Before the receivers exist: a YouTube Music phone must pair with the YouTube Music
+  // screen, or it gets no playback state back at all (dialtheme.js).
   await routeMusicLaunches({
     logger: console,
-    onReroute: (r) => activity.info('YouTube Music phone paired with the YouTube Music screen',
+    onReroute: (r) => activityLog.info('YouTube Music phone paired with the YouTube Music screen',
       { source: SOURCES.PHONE, detail: `its DIAL launch named theme '${r.from}'; the phone itself binds as 'm'` }),
   });
-
-  // The connected remotes' apps (`android.m-phone-…`, `web`…), for the volume step: a
-  // small change counts as a button press only while every remote is a phone app.
-  const senderApps = new Map();
-  const onlyPhones = () => senderApps.size > 0 && [ ...senderApps.values() ].every((app) => /^(android|ios)/.test(app ?? ''));
-
-  const player = new MpvPlayer(mpv, metadata, resolver,
-    { catalogue, history, cache, limit: playLimit, activity, buttonSenders: onlyPhones });
 
   // Keeps yt-dlp current (ytdlpupdate.js): the admin page's button, a check shortly after
   // start that the daemon runs the installed version, and — when YTCR_YTDLP_AUTO_UPDATE_HOURS
@@ -409,92 +552,28 @@ async function main() {
     python,
     ytdlp: process.env.YTCR_YTDL_PATH,
     daemon: () => ytdlpDaemon,
-    activity,
+    activity: activityLog,
     autoUpdateHours: Number(process.env.YTCR_YTDLP_AUTO_UPDATE_HOURS || 0),
     logger: console,
   });
 
-  const receiver = new YouTubeCastReceiver(player, {
-    dial: {
-      port: dialPort,
-      ...(bindAddress ? { bindToAddresses: [ bindAddress ] } : {}),
-    },
-    device: { name: deviceName, screenName },
-    // Next/previous from the list the phone sent (castqueue.js). The library's own
-    // handler asks YouTube anonymously, cannot see private lists or Liked Music, and so
-    // ended those casts after their first song.
-    app: { playlistRequestHandler: new CastQueueHandler({ catalogue }) },
-    logLevel: process.env.YTCR_LOG_LEVEL || 'info',
-  });
-  mpv.setLogger(receiver.logger);
-  resolver.setLogger?.(receiver.logger);
-  ytdlpDaemon?.setLogger(receiver.logger);
-  catalogue.setLogger(receiver.logger);
-  cache?.setLogger(receiver.logger);
-  playLimit.setLogger(receiver.logger);
-  history.setLogger(receiver.logger);
-  updater.setLogger(receiver.logger);
-  metadata?.attach(mpv);
+  const shared = {
+    resolver, catalogue, history, cache, bindAddress, addonHost, activityLog, streamCount: streamConfigs.length,
+  };
+  const streams = [];
+  for (const config of streamConfigs) {
+    streams.push(await startStream(config, shared));
+  }
+  const logger = streams[0].receiver.logger;
+  resolver.setLogger?.(logger);
+  ytdlpDaemon?.setLogger(logger);
+  catalogue.setLogger(logger);
+  cache?.setLogger(logger);
+  history.setLogger(logger);
+  updater.setLogger(logger);
 
-  /** The phone currently driving us, for the admin page to show. Kept from the
-   *  events rather than read out of the library, because these are the same two
-   *  moments the log already reports. */
-  let connectedSender = null;
-
-  receiver.on('senderConnect', (sender) => {
-    // Fresh session state for the first track. It expires in minutes (see
-    // MAX_WARM_AGE_S), and the first play after a connect is the resolve least able to
-    // absorb a retry — the user is waiting on it with nothing prefetched.
-    ytdlpDaemon?.refresh('sender connected');
-    senderApps.set(sender.id, sender.app ?? null);
-    const isYtMusic = sender.client?.key === Constants.CLIENTS.YTMUSIC.key;
-    connectedSender = {
-      name: sender.name,
-      client: sender.client?.name ?? null,
-      yt_music: isYtMusic,
-      since: Date.now(),
-    };
-    activity.info(`Phone connected: ${sender.name}`, { source: SOURCES.PHONE, detail: sender.client?.name ?? null });
-    receiver.logger.info(
-      `[ytcr] sender connected: ${sender.name}` +
-      `${sender.client?.name ? ` (${sender.client.name})` : ''}` +
-      `${isYtMusic ? ' — YouTube Music' : ''}`);
-  });
-  receiver.on('senderDisconnect', (sender) => {
-    senderApps.delete(sender.id);
-    connectedSender = null;
-    activity.info(`Phone disconnected: ${sender.name}`, { source: SOURCES.PHONE });
-    receiver.logger.info(`[ytcr] sender disconnected: ${sender.name}`);
-  });
-  // What the phone is told when the receiver changes song by itself (a song ended, an
-  // unplayable one was skipped): the library sends `nowPlaying` with exactly these fields,
-  // and a phone that keeps showing the old song is otherwise impossible to tell apart from
-  // one that was never told. Changes a phone asked for carry its AID and are left out.
-  player.on('state', ({ AID, current, previous }) => {
-    if (!connectedSender || (AID !== undefined && AID !== null)) {
-      return;
-    }
-    const now = current?.queue?.current;
-    const was = previous?.queue?.current;
-    if (!now || (was && was.id === now.id && was.context?.index === now.context?.index
-      && previous.queue.id === current.queue.id)) {
-      return;
-    }
-    const c = now.context ?? {};
-    const title = catalogue.track(now.id)?.title;
-    activity.info(`Told the phone: now playing ${title ? `“${title}”` : now.id}`, {
-      detail: `nowPlaying ${now.id}, list ${c.playlistId ?? 'none'}, index ${c.index ?? 'none'}`
-        + `${c.params ? ', params' : ''}${c.ctt ? ', ctt' : ''}`,
-      videoId: now.id,
-    });
-  });
-  receiver.on('error', (error) => {
-    receiver.logger.error('[ytcr] receiver error:', error);
-  });
-
-  await mpv.start();
   if (ytdlpDaemon) {
-    // Started before the receiver so its prewarm resolve overlaps with becoming
+    // Started before the receivers so its prewarm resolve overlaps with becoming
     // discoverable. If a cast arrives while the prewarm is still running, the first
     // track waits behind it on the mode's lock rather than starting a second cold
     // extraction beside it — measured: 2.0 s wall for a 1.1 s resolve that queued.
@@ -510,36 +589,42 @@ async function main() {
       await ytdlpDaemon.start();
     }
     catch (e) {
-      receiver.logger.warn(
+      logger.warn(
         `[ytcr] resolver daemon did not start (${e.message}) — resolving with one yt-dlp per track `
         + 'until it is up again; playlists without a phone need it too');
     }
   }
-  await receiver.start();
+  for (const s of streams) {
+    await s.start();
+  }
   updater.start();
 
-  // The admin page (admin.js): the RTP source on the router and the cookie jar,
-  // which are the two things outside the phone's app that decide whether a cast is
-  // audible. Only when a port is set — in the add-on that is ingress, so Home
-  // Assistant has authenticated the visitor; on the Pi it is opt-in, because this
-  // page writes a Google credential and nothing there asks who is asking.
+  // The admin page (admin.js): per stream the RTP source on the router, the player and
+  // the auto-stop; for all of them the cookie jar and the repairs. Only when a port is
+  // set — in the add-on that is ingress, so Home Assistant has authenticated the
+  // visitor; on the Pi it is opt-in, because this page writes a Google credential and
+  // nothing there asks who is asking.
   const admin = startAdmin({
     port: Number(process.env.YTCR_ADMIN_PORT) || null,
     bind: process.env.YTCR_ADMIN_BIND || undefined,
-    device: {
-      name: deviceName,
-      screenName,
-      dialPort,
-      bindAddress,
-      // `pipewire/ytm-out` is an mpv device spec; the node name is the part the
-      // PipeWire graph knows it by.
-      sinkName: audioDevice.replace(/^pipewire\//, ''),
-    },
-    router: {
-      host: addonHost ?? '127.0.0.1',
-      apiPort: Number(process.env.YTCR_ADDON_API_PORT || 8099),
-    },
-    rtpPort: Number(process.env.YTCR_RTP_PORT || 46001),
+    streams: streams.map((s) => ({
+      id: s.stream.id,
+      device: {
+        name: s.stream.name,
+        screenName: s.stream.screenName,
+        dialPort: s.stream.dialPort,
+        bindAddress,
+        // `pipewire/ytm-out` is an mpv device spec; the node name is the part the
+        // PipeWire graph knows it by.
+        sinkName: s.stream.audioDevice.replace(/^pipewire\//, ''),
+      },
+      rtpPort: s.stream.rtpPort,
+      probes: { mpv: s.mpv, sender: s.sender },
+      playLimit: s.playLimit,
+      activity: s.activity,
+      volume: { get: () => s.player.getVolume(), set: (v) => s.player.setVolume(v) },
+    })),
+    router: { host: addonHost ?? '127.0.0.1', apiPort: ROUTER_API_PORT },
     jar: {
       file: process.env.YTCR_COOKIES,
       // The jar helper is pure stdlib, so any python3 will do — unlike the resolver
@@ -549,21 +634,17 @@ async function main() {
       jsRuntime: process.env.YTCR_JS_RUNTIME || 'quickjs',
       probeUrl: process.env.YTCR_PROBE_URL || null,
     },
-    probes: {
-      mpv,
-      resolverDaemon: () => !!ytdlpDaemon,
-      sender: () => connectedSender,
-    },
-    playLimit,
-    activity,
-    volume: { get: () => player.getVolume(), set: (v) => player.setVolume(v) },
+    resolverDaemon: () => !!ytdlpDaemon,
+    activity: activityLog,
+    // The extra streams are add-on options, edited on the page; the Pi has no Supervisor.
+    streamOptions: process.env.SUPERVISOR_TOKEN ? new AddonOptions() : null,
     maintenance: {
       // What restarting the add-on did for the resolver, without stopping the song: the
       // fast path's visitor, every cached URL and verdict, and the yt-dlp process.
       resetResolver: resolver.enabled ? async () => {
         resolver.reset();
         const restarted = ytdlpDaemon?.restart('reset from the admin page') ?? false;
-        activity.ok('Resolver reset', { detail: `fresh VISIONOS visitor, cached URLs dropped${restarted ? ', yt-dlp restarted' : ''}` });
+        activityLog.ok('Resolver reset', { detail: `fresh VISIONOS visitor, cached URLs dropped${restarted ? ', yt-dlp restarted' : ''}` });
       } : null,
       updater,
       loadedYtdlp: () => ytdlpDaemon?.version ?? null,
@@ -579,43 +660,8 @@ async function main() {
         }
       } : null,
     },
-    logger: receiver.logger,
+    logger,
   });
-
-  // The control API (control.js): Home Assistant's way to play, pause, skip and start a
-  // playlist without a phone. Off unless a port is set. Loopback by default — in the
-  // add-on, Home Assistant and the router are on this host, and the API has no
-  // authentication. The URL announced to the router is what Home Assistant will call,
-  // so a LAN bind announces the LAN address the DIAL server uses.
-  const controlPort = Number(process.env.YTCR_CONTROL_PORT) || null;
-  const controlBind = process.env.YTCR_CONTROL_BIND || '127.0.0.1';
-  const controlHost = [ '0.0.0.0', '::' ].includes(controlBind) ? (bindAddress ?? '127.0.0.1') : controlBind;
-  const control = startControl({
-    port: controlPort,
-    bind: controlBind,
-    advertisedUrl: process.env.YTCR_CONTROL_URL || `http://${controlHost}:${controlPort}`,
-    controller: new Controller({
-      player,
-      catalogue,
-      history,
-      activity,
-      sender: () => connectedSender,
-      info: { name: deviceName, rtpPort: Number(process.env.YTCR_RTP_PORT || 46001) },
-    }),
-    // Announced where the now-playing reports go; without a router there is no one to tell.
-    router: addonHost
-      ? { host: addonHost, apiPort: Number(process.env.YTCR_ADDON_API_PORT || 8099),
-        rtpPort: Number(process.env.YTCR_RTP_PORT || 46001) }
-      : null,
-    logger: receiver.logger,
-  });
-
-  receiver.logger.info(
-    `[ytcr] ready — DIAL name "${deviceName}" on ${bindAddress ?? 'all interfaces'}:${dialPort}, ` +
-    `audio -> ${audioDevice}` +
-    (metadata ? `, metadata -> ${addonHost}` : ', metadata reporting off') +
-    (ytdlpDaemon ? ', resolver: long-lived yt-dlp' : ', resolver: yt-dlp per track') +
-    (control ? `, control API on :${controlPort}` : ', control API off'));
 
   let stopping = false;
   const shutdown = async (signal) => {
@@ -623,24 +669,11 @@ async function main() {
       return;
     }
     stopping = true;
-    receiver.logger.info(`[ytcr] ${signal} — shutting down`);
+    logger.info(`[ytcr] ${signal} — shutting down`);
     // First, so a page mid-refresh cannot hold the process open past its answer.
     admin?.close();
     updater.stop();
-    // Withdraws the announcement, so Home Assistant marks the source unavailable now
-    // rather than when the router's TTL runs out.
-    await control?.close().catch(() => {});
-    try {
-      await receiver.stop();
-    }
-    catch (e) {
-      receiver.logger.warn(`[ytcr] receiver stop failed: ${e.message}`);
-    }
-    // Leave the add-on with a cleared entry rather than a track that stopped
-    // playing when this service did.
-    metadata?.stopped();
-    metadata?.close();
-    await mpv.stop();
+    await Promise.all(streams.map((s) => s.stop()));
     await ytdlpDaemon?.stop();
     process.exit(0);
   };
@@ -661,7 +694,7 @@ main().catch(async (e) => {
     console.error('[ytcr] fatal:', e);
   }
   try {
-    await mpvClient?.stop();
+    await Promise.all(mpvClients.map((m) => m.stop()));
     await ytdlpDaemon?.stop();
   }
   catch { /* best effort on the way out */ }

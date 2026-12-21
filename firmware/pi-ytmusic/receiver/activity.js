@@ -52,10 +52,11 @@ export default class Activity {
    * `burst` (the seq of its first entry), so a reader drops whichever of them it shows —
    * it may have missed the ones in between. Seven volume presses read as one line.
    */
-  record(level, text, { source = SOURCES.RECEIVER, detail = null, videoId = null, coalesce = null } = {}) {
+  record(level, text, { source = SOURCES.RECEIVER, detail = null, videoId = null, coalesce = null, stream = null } = {}) {
     const lastEntry = this.#entries.at(-1);
     let burst = null;
-    if (coalesce && lastEntry?.coalesce === coalesce && Date.now() - lastEntry.at < COALESCE_MS) {
+    if (coalesce && lastEntry?.coalesce === coalesce && lastEntry.stream === stream
+      && Date.now() - lastEntry.at < COALESCE_MS) {
       this.#entries.pop();
       burst = lastEntry.burst;
     }
@@ -70,6 +71,7 @@ export default class Activity {
       text: String(text),
       detail: detail === null || detail === undefined ? null : String(detail),
       video_id: videoId,
+      stream,
     });
     if (this.#entries.length > this.#max) {
       this.#entries.splice(0, this.#entries.length - this.#max);
@@ -98,6 +100,26 @@ export default class Activity {
   }
 
   /**
+   * This log as one stream sees it: every entry recorded through the view carries that
+   * stream's id, so one list can show all streams and still say which one each line is
+   * about. Reading goes to the whole log.
+   */
+  forStream(stream) {
+    const log = this;
+    const tagged = (opts) => ({ ...opts, stream });
+    return {
+      record: (level, text, opts) => log.record(level, text, tagged(opts)),
+      command: (source, text, opts) => log.command(source, text, tagged(opts)),
+      ok: (text, opts) => log.ok(text, tagged(opts)),
+      info: (text, opts) => log.info(text, tagged(opts)),
+      warn: (text, opts) => log.warn(text, tagged(opts)),
+      error: (text, opts) => log.error(text, tagged(opts)),
+      since: (after) => log.since(after),
+      forStream: (other) => log.forStream(other),
+    };
+  }
+
+  /**
    * Entries newer than `after` (a `seq` from an earlier read; 0 = from the start),
    * oldest first, at most MAX_PER_READ — the newest ones when there are more.
    * `last` is the newest seq, for the next read.
@@ -117,4 +139,5 @@ export const NO_ACTIVITY = Object.freeze({
   warn() { return 0; },
   error() { return 0; },
   since() { return { entries: [], last: 0 }; },
+  forStream() { return NO_ACTIVITY; },
 });

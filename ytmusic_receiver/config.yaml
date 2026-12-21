@@ -76,6 +76,7 @@ options:
   control_port: 8094
   audio_cache_mb: 1024
   log_level: info
+  extra_streams: []
 schema:
   # Name shown in the YouTube Music app's Cast menu.
   device_name: str
@@ -115,6 +116,9 @@ schema:
   # it off. Excluded from backups (below): it is a cache, refilled by playing.
   audio_cache_mb: int(0,100000)
   log_level: list(debug|info|warn|error)
+  extra_streams:
+    - name: str
+      rtp_port: port?
 # The audio cache is gigabytes of re-downloadable songs; a backup of it would only be big.
 backup_exclude:
   - "audio-cache"

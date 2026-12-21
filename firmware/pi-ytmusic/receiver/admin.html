@@ -50,6 +50,8 @@
   header { margin-bottom: 20px; }
   h1 { font-size: 1.4rem; margin: 0 0 4px; }
   header p { margin: 0; color: var(--muted); font-size: 0.9rem; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .tabs button[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: #fff; }
   section {
     background: var(--card);
     border: 1px solid var(--border);
@@ -94,11 +96,17 @@
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
 
   input[type=file] { font: inherit; font-size: 0.9rem; max-width: 100%; }
-  input[type=number] {
+  input[type=number], input.text {
     font: inherit; font-size: 0.9rem; width: 6rem; padding: 7px 10px;
     border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text);
   }
   label { font-size: 0.9rem; }
+  input.text { width: 100%; box-sizing: border-box; }
+  table.streams { width: 100%; border-collapse: collapse; margin-top: 10px; }
+  table.streams th { text-align: left; color: var(--muted); font-size: 0.86rem; font-weight: normal; padding: 4px 6px; }
+  table.streams td { padding: 4px 6px; vertical-align: middle; }
+  table.streams td.port { width: 8rem; }
+  table.streams td.act { width: 1%; white-space: nowrap; }
   input[type=range] { flex: 1 1 14rem; max-width: 22rem; accent-color: var(--primary); }
   .vol-value { font-variant-numeric: tabular-nums; min-width: 3.2rem; font-weight: 600; }
   pre {
@@ -149,6 +157,10 @@
   <header>
     <h1>YouTube Music Cast Receiver</h1>
     <p id="subtitle">Loading…</p>
+    <!-- One button per stream (streams.js), shown only when there is more than one. The
+         sections below are about the stream picked here; the activity list is about all
+         of them, and the YouTube account and the repairs are shared. -->
+    <nav id="streams" class="tabs" aria-label="Streams" hidden></nav>
   </header>
 
   <!-- 0. what just happened ------------------------------------------------ -->
@@ -271,6 +283,28 @@
     </details>
   </section>
 
+  <!-- 3b. the cast targets --------------------------------------------- -->
+  <section id="streams-section">
+    <h2>Streams <span id="streams-pill" class="pill unknown">checking…</span></h2>
+    <p class="small muted">
+      Each stream is one more device in YouTube Music's Cast menu and one more source on
+      the router, so different songs can play on different speakers at once. A new stream
+      gets its router source by itself; route it like the first one. The song cache, the
+      resolver and the YouTube account are shared by all of them. A phone casts to one
+      device at a time, so two streams playing at once need two phones, or Home Assistant.
+    </p>
+    <table class="streams">
+      <thead><tr><th>Name in the Cast menu</th><th>RTP port</th><th></th></tr></thead>
+      <tbody id="streams-rows"></tbody>
+    </table>
+    <div class="row">
+      <button id="streams-add" class="secondary">Add stream</button>
+      <button id="streams-save" disabled>Save and restart</button>
+      <span id="streams-hint" class="small muted"></span>
+    </div>
+    <div id="streams-msg" class="msg" hidden></div>
+  </section>
+
   <!-- 4. the receiver itself --------------------------------------------- -->
   <section>
     <h2>Receiver <span id="recv-pill" class="pill unknown">checking…</span></h2>
@@ -352,8 +386,16 @@ function message(el, ok, body, output) {
 const ms = (v) => (v === null ? null : `${(v / 1000).toFixed(0)} s`);
 const when = (epochMs) => (epochMs ? new Date(epochMs).toLocaleString() : null);
 
+/** The stream the page shows: null until the receiver has said which streams it has. */
+let currentStream = null;
+/** Stream id → name, for the activity list. */
+const streamNames = new Map();
+
+/** Every request names the stream shown; the ones about shared things ignore it. */
 async function api(path, init) {
-  const res = await fetch(path, init);
+  const url = currentStream
+    ? `${path}${path.includes('?') ? '&' : '?'}stream=${encodeURIComponent(currentStream)}` : path;
+  const res = await fetch(url, init);
   const body = await res.json().catch(() => ({}));
   return { status: res.status, body };
 }
@@ -740,6 +782,148 @@ $('m-restart').addEventListener('click', async () => {
   }, 20000);
 });
 
+// --- streams -----------------------------------------------------------------
+
+const MAX_EXTRA_STREAMS = 8;
+let streamsArmed = null;
+let streamsEditable = false;
+
+function streamRow(entry, running) {
+  const tr = document.createElement('tr');
+  const name = document.createElement('input');
+  name.className = 'text';
+  name.maxLength = 40;
+  name.value = entry.name ?? '';
+  name.placeholder = 'e.g. Küche';
+  const port = document.createElement('input');
+  port.type = 'number';
+  port.min = 1024;
+  port.max = 65535;
+  port.value = entry.rtp_port ?? '';
+  // An empty port is picked by the add-on; say which one it runs on now.
+  const now = running.find((r) => r.name.toLowerCase() === String(entry.name ?? '').toLowerCase());
+  port.placeholder = now ? `auto (${now.rtp_port})` : 'auto';
+  const remove = document.createElement('button');
+  remove.className = 'secondary';
+  remove.textContent = 'Remove';
+  remove.addEventListener('click', () => {
+    tr.remove();
+    streamsChanged();
+  });
+  for (const input of [ name, port ]) {
+    input.disabled = !streamsEditable;
+    input.addEventListener('input', streamsChanged);
+  }
+  remove.disabled = !streamsEditable;
+  const cells = [ [ '', name ], [ 'port', port ], [ 'act', remove ] ];
+  for (const [ cls, child ] of cells) {
+    const td = document.createElement('td');
+    if (cls) td.className = cls;
+    td.append(child);
+    tr.append(td);
+  }
+  tr.dataset.extra = '1';
+  return tr;
+}
+
+function primaryRow(primary) {
+  const tr = document.createElement('tr');
+  const name = document.createElement('td');
+  name.textContent = primary.name;
+  const port = document.createElement('td');
+  port.className = 'port';
+  port.textContent = String(primary.rtp_port);
+  const note = document.createElement('td');
+  note.className = 'act small muted';
+  note.textContent = 'set in Configuration';
+  note.title = 'The first stream is the add-on\'s own device_name and rtp_port options.';
+  tr.append(name, port, note);
+  return tr;
+}
+
+function extraRows() {
+  return [ ...$('streams-rows').querySelectorAll('tr[data-extra]') ];
+}
+
+function streamsChanged() {
+  $('streams-save').disabled = !streamsEditable;
+  $('streams-add').disabled = !streamsEditable || extraRows().length >= MAX_EXTRA_STREAMS;
+  $('streams-hint').textContent = streamsEditable ? 'Saving restarts the add-on, which stops whatever plays.' : '';
+}
+
+async function loadStreams() {
+  const { status, body } = await api('api/streams');
+  if (status !== 200) {
+    $('streams-section').hidden = true;
+    return;
+  }
+  streamsEditable = !!body.editable;
+  const rows = $('streams-rows');
+  rows.replaceChildren(primaryRow(body.primary));
+  const extra = body.extra ?? body.running.slice(1);
+  for (const entry of extra) {
+    rows.append(streamRow(entry, body.running));
+  }
+  const saved = extra.map((e) => e.name.toLowerCase()).join('|');
+  const runs = body.running.slice(1).map((r) => r.name.toLowerCase()).join('|');
+  if (body.error) {
+    pill($('streams-pill'), 'bad', 'cannot read the options');
+    message($('streams-msg'), false, `The Supervisor did not answer: ${body.error}`);
+  }
+  else if (saved !== runs) {
+    pill($('streams-pill'), 'warn', 'saved, not applied');
+  }
+  else {
+    pill($('streams-pill'), 'ok', `${body.running.length} stream${body.running.length === 1 ? '' : 's'}`);
+  }
+  streamsChanged();
+  $('streams-save').disabled = true;
+  if (!streamsEditable) {
+    $('streams-hint').textContent = 'Only the Home Assistant add-on can change its streams.';
+  }
+}
+
+$('streams-add').addEventListener('click', () => {
+  const tr = streamRow({ name: '' }, []);
+  $('streams-rows').append(tr);
+  tr.querySelector('input').focus();
+  streamsChanged();
+});
+
+$('streams-save').addEventListener('click', async () => {
+  const button = $('streams-save');
+  if (!streamsArmed) {
+    button.textContent = 'Click again to restart';
+    streamsArmed = setTimeout(() => {
+      streamsArmed = null;
+      button.textContent = 'Save and restart';
+    }, 4000);
+    return;
+  }
+  clearTimeout(streamsArmed);
+  streamsArmed = null;
+  button.textContent = 'Save and restart';
+  const extra = extraRows().map((tr) => {
+    const [ name, port ] = tr.querySelectorAll('input');
+    return { name: name.value.trim(), rtp_port: port.value === '' ? null : Number(port.value) };
+  });
+  button.disabled = true;
+  const { status, body } = await api('api/streams', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ extra_streams: extra }),
+  }).catch((e) => ({ status: 0, body: { error: e.message } }));
+  if (status === 202) {
+    message($('streams-msg'), true, 'Saved — the add-on restarts, and this page reconnects by itself in about 20 seconds.');
+    pill($('streams-pill'), 'warn', 'restarting');
+    setTimeout(() => void loadStreams(), 25000);
+  }
+  else {
+    message($('streams-msg'), false, `Not saved: ${body.error ?? `HTTP ${status}`}`);
+    button.disabled = false;
+  }
+});
+
 // --- activity ----------------------------------------------------------------
 
 const ACTIVITY_MS = 2000;
@@ -755,9 +939,11 @@ const clock = (at) => new Date(at).toLocaleTimeString([], { hour: '2-digit', min
 function activityItem(e) {
   const li = document.createElement('li');
   li.className = e.level;
+  const source = SOURCE_LABEL[e.source] ?? e.source;
+  const stream = streamNames.size > 1 && e.stream ? streamNames.get(e.stream) ?? e.stream : null;
   const cells = [
     [ 'act-time', clock(e.at) ],
-    [ 'act-src', SOURCE_LABEL[e.source] ?? e.source ],
+    [ 'act-src', stream ? `${stream} · ${source}` : source ],
     [ 'act-text', e.text ],
   ];
   for (const [ cls, value ] of cells) {
@@ -836,9 +1022,41 @@ async function pollActivity() {
 
 // --- poll ------------------------------------------------------------------
 
+function renderStreams(body) {
+  const streams = body.streams ?? [];
+  streamNames.clear();
+  for (const st of streams) {
+    streamNames.set(st.id, st.name);
+  }
+  currentStream = body.stream ?? null;
+  const nav = $('streams');
+  nav.hidden = streams.length < 2;
+  if (nav.hidden) {
+    return;
+  }
+  const shown = [ ...nav.children ].map((b) => `${b.dataset.id}=${b.textContent}`).join('|');
+  if (shown !== streams.map((st) => `${st.id}=${st.name}`).join('|')) {
+    nav.replaceChildren(...streams.map((st) => {
+      const b = document.createElement('button');
+      b.className = 'secondary';
+      b.dataset.id = st.id;
+      b.textContent = st.name;
+      b.addEventListener('click', () => {
+        currentStream = st.id;
+        void refresh();
+      });
+      return b;
+    }));
+  }
+  for (const b of nav.children) {
+    b.setAttribute('aria-pressed', String(b.dataset.id === currentStream));
+  }
+}
+
 async function refresh() {
   try {
     const { body } = await api('api/status');
+    renderStreams(body);
     renderRoute(body);
     renderJar(body);
     renderLimit(body);
@@ -849,7 +1067,10 @@ async function refresh() {
   }
 }
 
-await Promise.all([ refresh(), pollActivity() ]);
+// The status first: it says which streams there are, which the activity list labels by.
+await refresh();
+await pollActivity();
+await loadStreams().catch(() => { $('streams-section').hidden = true; });
 setInterval(refresh, REFRESH_MS);
 setInterval(pollActivity, ACTIVITY_MS);
 </script>

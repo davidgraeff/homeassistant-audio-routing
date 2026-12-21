@@ -1170,7 +1170,10 @@ step (`yt-cast-receiver` ships JS + typings, so plain Node runs it):
 
 | File | Role |
 |---|---|
-| `index.js` | Config from env, DIAL bind-address selection, receiver wiring, `SIGTERM` shutdown |
+| `index.js` | Config from env, DIAL bind-address selection, receiver wiring per stream, `SIGTERM` shutdown |
+| `streams.js` | The streams one process runs (`YTCR_STREAMS`, written by the add-on's run.sh): each a cast target with its own DIAL port, sink, RTP port, control port and state directory; one stream from the old variables without it |
+| `streamconfig.js` | The extra streams as the admin page edits them: checked like run.sh would, then saved into the add-on's options through the Supervisor |
+| `filestore.js` | A yt-cast-receiver data store in one JSON file, so each extra stream keeps its own Lounge screens (the first keeps the library's default store) |
 | `player.js` | `MpvPlayer extends Player` — the nine abstract methods, plus `end-file` → advance queue |
 | `mpv.js` | JSON-IPC client: spawns one long-lived `mpv --idle`, request/reply by `request_id`, re-emits mpv events, forwards mpv's stderr into the log, respawns mpv if it dies |
 | `resolver.js` | Pre-resolves the next track to a direct URL; remote-cipher-first with a local fallback |

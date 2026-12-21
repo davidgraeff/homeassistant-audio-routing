@@ -26,7 +26,7 @@ import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
 const SECRET_PARAM = 'enable_screen_id_secret_generation=true';
-/** Screens kept: the two the library runs, plus a few replaced ones. */
+/** Screens kept by default: the two the library runs per stream, plus a few replaced ones. */
 const KEEP = 8;
 
 /** Screen id → secret, kept in a small JSON file. */
@@ -34,10 +34,12 @@ export class ScreenSecrets {
   #file;
   #logger;
   #secrets = new Map();
+  #keep;
 
-  constructor({ file = null, logger = console } = {}) {
+  constructor({ file = null, logger = console, keep = KEEP } = {}) {
     this.#file = file;
     this.#logger = logger;
+    this.#keep = keep;
     if (!file) {
       return;
     }
@@ -63,7 +65,7 @@ export class ScreenSecrets {
   set(screenId, secret) {
     this.#secrets.delete(screenId);
     this.#secrets.set(screenId, secret);
-    while (this.#secrets.size > KEEP) {
+    while (this.#secrets.size > this.#keep) {
       this.#secrets.delete(this.#secrets.keys().next().value);
     }
     if (!this.#file) {
@@ -177,7 +179,7 @@ export function withScreenSecret(original) {
  * Install all of it once. Returns false when the library's layout changed, in which case
  * nothing is changed and the sessions fail as they would without this.
  */
-export async function sendScreenSecrets({ file = null, logger = console } = {}) {
+export async function sendScreenSecrets({ file = null, logger = console, keep = KEEP } = {}) {
   let URLS;
   let BindParams;
   try {
@@ -198,7 +200,7 @@ export async function sendScreenSecrets({ file = null, logger = console } = {}) 
   if (globalThis.fetch.screenSecrets) {
     return true;
   }
-  const secrets = new ScreenSecrets({ file, logger });
+  const secrets = new ScreenSecrets({ file, logger, keep });
   if (!URLS.GENERATE_SCREEN_ID.includes(SECRET_PARAM)) {
     URLS.GENERATE_SCREEN_ID += (URLS.GENERATE_SCREEN_ID.includes('?') ? '&' : '?') + SECRET_PARAM;
   }

@@ -33,6 +33,7 @@ import { execFile } from 'child_process';
 import { existsSync } from 'fs';
 import { readFile, rename, stat, unlink, writeFile } from 'fs/promises';
 import path from 'path';
+import { validateExtraStreams } from './streamconfig.js';
 import { fileURLToPath } from 'url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -124,10 +125,12 @@ function json(res, status, body) {
 class Router {
   #base;
   #rtpPort;
+  #label;
 
-  constructor({ host, apiPort, rtpPort }) {
+  constructor({ host, apiPort, rtpPort, label = SOURCE_LABEL }) {
     this.#base = `http://${host}:${apiPort}`;
     this.#rtpPort = rtpPort;
+    this.#label = label;
   }
 
   get base() {
@@ -200,7 +203,7 @@ class Router {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          label: SOURCE_LABEL,
+          label: this.#label,
           kind: 'rtp',
           rtp: { port: this.#rtpPort, source_addr: '0.0.0.0', ...REQUIRED_RTP },
         }),
@@ -227,6 +230,24 @@ class Router {
     return { ok: true, action: 'corrected', router: await this.status() };
   }
 }
+
+/**
+ * Remove the router's source on our port, for a stream that is going away. A source
+ * that is not there is not an error.
+ */
+Router.prototype.remove = async function remove() {
+  const now = await this.status();
+  if (!now.reachable) {
+    return { ok: false, error: now.error };
+  }
+  if (!now.source) {
+    return { ok: true, action: 'absent' };
+  }
+  const res = await fetch(`${this.base}/api/sources/${encodeURIComponent(now.source.id)}`, {
+    method: 'DELETE', signal: AbortSignal.timeout(ROUTER_TIMEOUT_MS),
+  });
+  return res.ok ? { ok: true, action: 'removed' } : { ok: false, error: `DELETE /api/sources → ${res.status}` };
+};
 
 /** Which of the required RTP settings the router's source gets wrong, in words. */
 function mismatches(rtp) {
@@ -453,56 +474,79 @@ async function playback(mpv) {
  * @param {object} o
  * @param {number|null} o.port           YTCR_ADMIN_PORT; null disables the page entirely.
  * @param {string|undefined} o.bind      Address to listen on; undefined = every interface.
- * @param {object} o.device              What this receiver advertises (name, ports, sink).
+ * @param {object[]} [o.streams]        The cast targets (streams.js), the first being the one the
+ *   page opens on. Each is `{id, device, rtpPort, probes: {mpv, sender}, playLimit, activity,
+ *   volume}`: what it advertises (name, ports, sink), the UDP port it transmits to, its live
+ *   state, its auto-stop (playlimit.js), its view of the activity log, and its own level —
+ *   the one the phone's buttons move — through its player, so a phone sees the change. A
+ *   request names its stream with `?stream=<id>`; without, it is about the first.
  * @param {object} o.router              `{host, apiPort}` of the audio-router add-on.
- * @param {number} o.rtpPort             The UDP port this receiver transmits to.
  * @param {object} o.jar                 `{file, python, ytdlp, jsRuntime}` for the cookie jar.
- * @param {object} o.probes              `{mpv, resolverDaemon, sender}` live state accessors.
- * @param {object} [o.playLimit]         The auto-stop (playlimit.js); its limit is set here.
- * @param {object} [o.activity]          Commands and outcomes (activity.js), listed live on the page.
+ * @param {Function} [o.resolverDaemon]  Whether the shared resolver daemon runs.
+ * @param {object} [o.activity]          The whole activity log (activity.js), listed live on the page.
  * @param {object} [o.maintenance]       The page's repair buttons:
  *   `resetResolver()` (fresh visitor, dropped URLs, restarted yt-dlp),
  *   `updater` (ytdlpupdate.js), `restartAddon()` (null where nothing can restart us),
  *   `loadedYtdlp()` (the version the resolver daemon imported).
- * @param {object} [o.volume]            `{ get(), set({level, muted}) }`: the receiver's own level —
- *   the one the phone's buttons move — through the player, so a phone sees the change.
+ *
+ * Without `streams`, `device`, `rtpPort`, `probes` (with `resolverDaemon`), `playLimit`,
+ * `activity` and `volume` describe the one stream.
  */
-export default function startAdmin({ port, bind, device, router, rtpPort, jar, probes, playLimit = null,
-  activity = null, maintenance = {}, volume = null, logger = console }) {
+export default function startAdmin({ port, bind, streams = null, router, jar, resolverDaemon = null,
+  activity = null, maintenance = {}, streamOptions = null, logger = console,
+  // One stream, the way callers described it before there could be several.
+  device, rtpPort, probes, playLimit = null, volume = null }) {
   if (!port) {
     return null;
   }
-  const api = new Router({ ...router, rtpPort });
+  const list = (streams ?? [ { id: 'main', device, rtpPort, probes, playLimit, activity, volume } ]).map((st, i) => ({
+    ...st,
+    // The first stream's source keeps the label it always had; the others are named
+    // after their stream, which is what the router derives their node names from.
+    api: new Router({ ...router, rtpPort: st.rtpPort, label: i === 0 ? SOURCE_LABEL : st.device.name }),
+    sink: sinkProbe(st.device.sinkName),
+    activity: st.activity ?? null,
+    playLimit: st.playLimit ?? null,
+    volume: st.volume ?? null,
+  }));
+  const daemonUp = resolverDaemon ?? probes?.resolverDaemon ?? (() => false);
+  // Shared entries (yt-dlp, cookies, repairs) go to the whole log; a stream's own go
+  // through its view of it, so they say which stream they are about.
+  const log = activity ?? list[0].activity;
+  /** The stream a request is about: `?stream=<id>`, the first one without. */
+  const pick = (url) => list.find((st) => st.id === url?.searchParams.get('stream')) ?? list[0];
   const cookies = new CookieJar(jar);
-  const sink = sinkProbe(device.sinkName);
   const ytdlpVersion = ytdlpVersionProbe(jar.ytdlp);
   const page = path.join(HERE, 'admin.html');
 
   const handlers = {
-    'GET /api/status': async () => {
+    'GET /api/status': async (req, url) => {
+      const st = pick(url);
       const [ routerStatus, cookieStatus, sinkPresent, version, play, level ] = await Promise.all([
-        api.status(), cookies.status(), sink(), ytdlpVersion(), playback(probes.mpv),
-        volume ? volume.get().catch(() => null) : null,
+        st.api.status(), cookies.status(), st.sink(), ytdlpVersion(), playback(st.probes.mpv),
+        st.volume ? st.volume.get().catch(() => null) : null,
       ]);
       return [ 200, {
+        stream: st.id,
+        streams: list.map((x) => ({ id: x.id, name: x.device.name, rtp_port: x.rtpPort, dial_port: x.device.dialPort })),
         receiver: {
           version: process.env.ADDON_VERSION ?? null,
-          device_name: device.name,
-          screen_name: device.screenName,
-          dial_port: device.dialPort,
-          bind_address: device.bindAddress ?? null,
-          sink_name: device.sinkName,
+          device_name: st.device.name,
+          screen_name: st.device.screenName,
+          dial_port: st.device.dialPort,
+          bind_address: st.device.bindAddress ?? null,
+          sink_name: st.device.sinkName,
           sink_present: sinkPresent,
-          resolver_daemon: probes.resolverDaemon(),
+          resolver_daemon: daemonUp(),
           ytdlp_version: version,
-          sender: probes.sender(),
+          sender: st.probes.sender(),
           playback: play,
           volume: level,
         },
-        rtp: { host: router.host, port: rtpPort, required: REQUIRED_RTP },
+        rtp: { host: router.host, port: st.rtpPort, required: REQUIRED_RTP },
         router: routerStatus,
         cookies: cookieStatus,
-        playback_limit: playLimit?.describe() ?? null,
+        playback_limit: st.playLimit?.describe() ?? null,
         maintenance: {
           ytdlp_installed: version,
           ytdlp_loaded: maintenance.loadedYtdlp?.() ?? null,
@@ -516,7 +560,67 @@ export default function startAdmin({ port, bind, device, router, rtpPort, jar, p
       } ];
     },
 
-    'POST /api/volume': async (req) => {
+    // The extra streams, as kept in the add-on's options (streamconfig.js). Read from
+    // there rather than from what runs, so a list saved but not yet applied shows as saved.
+    'GET /api/streams': async () => {
+      const editable = !!(streamOptions?.available && maintenance.restartAddon);
+      let extra = null;
+      let error = null;
+      if (streamOptions?.available) {
+        try {
+          extra = await streamOptions.extraStreams();
+        }
+        catch (e) {
+          error = e.message;
+        }
+      }
+      return [ 200, {
+        editable,
+        error,
+        primary: { name: list[0].device.name, rtp_port: list[0].rtpPort },
+        extra,
+        running: list.map((x) => ({ id: x.id, name: x.device.name, rtp_port: x.rtpPort })),
+      } ];
+    },
+
+    // Save the extra streams and restart, which is what applies them. A stream that is
+    // gone also loses its router source, so the router does not keep an input that
+    // nothing will ever send to again.
+    'PUT /api/streams': async (req) => {
+      if (!streamOptions?.available || !maintenance.restartAddon) {
+        return [ 404, { ok: false, error: 'streams can only be changed in the add-on' } ];
+      }
+      let body;
+      try {
+        body = JSON.parse(await readBody(req));
+      }
+      catch {
+        return [ 400, { ok: false, error: 'expected a JSON body' } ];
+      }
+      const checked = validateExtraStreams(body.extra_streams, { name: list[0].device.name, rtpPort: list[0].rtpPort });
+      if (!checked.ok) {
+        return [ 400, checked ];
+      }
+      await streamOptions.setExtraStreams(checked.streams);
+      const kept = new Set(checked.streams.map((x) => x.name.toLowerCase()));
+      for (const gone of list.slice(1).filter((x) => !kept.has(x.device.name.toLowerCase()))) {
+        const result = await gone.api.remove().catch((e) => ({ ok: false, error: e.message }));
+        logger.info(`[admin] stream "${gone.device.name}" removed; its router source: ${result.ok ? result.action : `not removed — ${result.error}`}`);
+      }
+      const names = checked.streams.map((x) => x.name).join(', ') || 'none';
+      log?.command('admin page', 'Streams changed — restarting the add-on', { detail: `extra streams: ${names}` });
+      logger.info(`[admin] extra streams saved (${names}); restarting the add-on to apply them`);
+      setTimeout(() => {
+        maintenance.restartAddon().catch((e) => {
+          logger.error(`[admin] add-on restart failed: ${e.message}`);
+          log?.error('Restarting the add-on failed', { detail: e.message });
+        });
+      }, 200);
+      return [ 202, { ok: true, extra: checked.streams } ];
+    },
+
+    'POST /api/volume': async (req, url) => {
+      const { volume, activity: streamLog } = pick(url);
       if (!volume) {
         return [ 404, { ok: false, error: 'this receiver has no volume control' } ];
       }
@@ -533,14 +637,14 @@ export default function startAdmin({ port, bind, device, router, rtpPort, jar, p
         return [ 400, { ok: false, error: 'level must be a whole number from 0 to 100' } ];
       }
       const muted = body.muted === undefined ? current.muted : body.muted === true;
-      activity?.command('admin page', muted ? 'Volume muted' : `Volume ${level}%`, { coalesce: 'page-volume' });
+      streamLog?.command('admin page', muted ? 'Volume muted' : `Volume ${level}%`, { coalesce: 'page-volume' });
       await volume.set({ level, muted });
       return [ 200, { ok: true, volume: await volume.get() } ];
     },
 
     'GET /api/activity': async (req, url) => {
       const after = Number(url.searchParams.get('after')) || 0;
-      return [ 200, activity ? activity.since(after) : { entries: [], last: 0 } ];
+      return [ 200, log ? log.since(after) : { entries: [], last: 0 } ];
     },
 
     // The repairs that used to need a shell: each one is what an add-on restart did for
@@ -549,7 +653,7 @@ export default function startAdmin({ port, bind, device, router, rtpPort, jar, p
       if (!maintenance.resetResolver) {
         return [ 404, { ok: false, error: 'this receiver has no resolver to reset' } ];
       }
-      activity?.command('admin page', 'Reset the resolver');
+      log?.command('admin page', 'Reset the resolver');
       await maintenance.resetResolver();
       return [ 200, { ok: true } ];
     },
@@ -558,7 +662,7 @@ export default function startAdmin({ port, bind, device, router, rtpPort, jar, p
       if (!maintenance.updater?.available) {
         return [ 404, { ok: false, error: 'yt-dlp cannot be updated here (no venv is configured)' } ];
       }
-      activity?.command('admin page', 'Update yt-dlp');
+      log?.command('admin page', 'Update yt-dlp');
       const result = await maintenance.updater.update();
       ytdlpVersion.invalidate();
       return [ result.ok ? 200 : 502, result ];
@@ -568,20 +672,21 @@ export default function startAdmin({ port, bind, device, router, rtpPort, jar, p
       if (!maintenance.restartAddon) {
         return [ 404, { ok: false, error: 'nothing here can restart this receiver' } ];
       }
-      activity?.command('admin page', 'Restart the add-on');
+      log?.command('admin page', 'Restart the add-on');
       logger.info('[admin] add-on restart requested');
       // Answered first: the restart takes this server down with the rest.
       setTimeout(() => {
         maintenance.restartAddon().catch((e) => {
           logger.error(`[admin] add-on restart failed: ${e.message}`);
-          activity?.error('Restarting the add-on failed', { detail: e.message });
+          log?.error('Restarting the add-on failed', { detail: e.message });
         });
       }, 200);
       return [ 202, { ok: true } ];
     },
 
     // The receiver's own settings. One so far: the auto-stop's maximum continuous play.
-    'POST /api/settings': async (req) => {
+    'POST /api/settings': async (req, url) => {
+      const { playLimit } = pick(url);
       if (!playLimit) {
         return [ 404, { ok: false, error: 'this receiver has no auto-stop' } ];
       }
@@ -601,9 +706,10 @@ export default function startAdmin({ port, bind, device, router, rtpPort, jar, p
       return [ 200, { ok: true, playback_limit: playLimit.describe() } ];
     },
 
-    'POST /api/rtp-source': async () => {
-      const result = await api.ensureSource();
-      logger.info(`[admin] RTP source on :${rtpPort}: ${result.ok ? result.action : `failed — ${result.error}`}`);
+    'POST /api/rtp-source': async (req, url) => {
+      const st = pick(url);
+      const result = await st.api.ensureSource();
+      logger.info(`[admin] RTP source on :${st.rtpPort}: ${result.ok ? result.action : `failed — ${result.error}`}`);
       return [ result.ok ? 200 : 502, result ];
     },
 
@@ -661,6 +767,28 @@ export default function startAdmin({ port, bind, device, router, rtpPort, jar, p
       json(res, 500, { ok: false, error: 'admin.html missing from this install' });
     });
   });
+
+  // An extra stream's router source is made for it, so adding a stream on this page is
+  // all it takes. Retried while the router is still starting. The first stream's stays
+  // the button's job, as it always was.
+  for (const st of list.slice(1)) {
+    void (async () => {
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const result = await st.api.ensureSource().catch((e) => ({ ok: false, error: e.message }));
+        if (result.ok) {
+          if (result.action !== 'unchanged') {
+            logger.info(`[admin] stream "${st.device.name}": router source on :${st.rtpPort} ${result.action}`);
+          }
+          return;
+        }
+        if (result.router?.reachable) {
+          logger.warn(`[admin] stream "${st.device.name}": no router source on :${st.rtpPort} — ${result.error}`);
+          return;
+        }
+        await new Promise((r) => { setTimeout(r, 30_000).unref?.(); });
+      }
+    })();
+  }
 
   server.on('error', (e) => {
     // A busy port must not take the receiver down with it: playback does not
